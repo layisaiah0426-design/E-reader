@@ -1,12 +1,14 @@
-# E-ink Display Firmware — STARTER
+# E-ink Display Firmware
 
-Starter Arduino firmware for Isaiah's LILYGO T5 E-Paper S3 Pro Lite e-ink
-device. **This is a starter skeleton, not finished firmware.** The core
-plumbing is real — display init, WiFi multi-network, hosted JSON fetch,
-home screen, touch, power sleep to photo, backlight, timer, reader modes —
-but most app screens are marked TODO and are not yet implemented. See
-`docs/DESIGN.md` for the full locked design, and the TODO list at the bottom
-of this file.
+Arduino firmware for Isaiah's LILYGO T5 E-Paper S3 Pro Lite e-ink
+device. The app layer is implemented — Calendar, Digest, News,
+Homework, Flashcards, Habits, Weather, Capture, Settings, Control
+Center, Spotify remote, all 9 games, Reader (TXT + stored-only EPUB),
+and hotspot WiFi setup — but the **display is not wired up yet**
+(the GxEPD2 constructor is intentionally commented out pending the
+Lite pinmap confirmation), so this is **not yet install-ready**.
+See `docs/DESIGN.md` for the full locked design, and the Status
+section at the bottom of this file.
 
 ## Hardware
 
@@ -60,7 +62,8 @@ the exact library versions.
 
 1. Install the ESP32 board package (Espressif).
 2. Select board **ESP32S3 Dev Module**, USB CDC On Boot: Enabled.
-3. Install libraries: `LilyGo-EPD47`, `GxEPD2`, `ArduinoJson`, `Button2`.
+3. Install libraries: `GxEPD2`, `ArduinoJson`. (Button handling is
+   local, `src/button.h` — no Button2 library needed.)
    Note: check the LilyGo wiki for the Lite before flashing — do not assume
    the basic T5 board's Arduino-ESP32 core version constraint applies.
 4. Open `e-ink-display/e-ink-display.ino`, set your WiFi in
@@ -122,7 +125,21 @@ It expects a JSON object like:
   ],
   "books": [
     {"title": "…", "file": "books/example.epub", "url": "https://…/example.epub"}
-  ]
+  ],
+  "weather": {
+    "location": "Rexburg, ID", "condition": "Snow", "temp_c": -4,
+    "high_c": -1, "low_c": -9, "humidity": 72, "wind_kph": 14,
+    "updated_at": "2026-12-08T07:00:00-07:00",
+    "forecast": [
+      {"day": "Tue", "condition": "Snow", "high_c": -1, "low_c": -9}
+    ]
+  },
+  "spotify": {
+    "playing": true,
+    "track": {"title": "…", "artist": "…", "duration_sec": 210},
+    "position_sec": 42, "volume": 50,
+    "queue": [{"title": "…", "artist": "…", "duration_sec": 180}]
+  }
 }
 ```
 
@@ -135,6 +152,11 @@ Field notes:
   further on their phone.
 - `books[].url` is only used when a book is not already on the SD card;
   the device downloads it to `/books/` on the card.
+- `weather` feeds the separate Weather app (current + 5-day forecast).
+- `spotify` feeds the Spotify remote (Now Playing + queue). The device
+  sends play/pause/skip/volume commands back via POST to
+  `HOSTED_BASE_URL/spotify-cmd` — the **server side of that relay is
+  TODO and not in this repo** (see Status below).
 
 ## Project layout
 
@@ -147,7 +169,23 @@ e-ink-firmware/
     e-ink-display.ino        main sketch: setup(), loop(), screens, touch
   src/
     config.h                 pins, WiFi placeholders, hosted URL, constants
+    main.cpp                 PlatformIO entry point (includes the .ino)
+    button.h                 tiny tap-button handler (local, no Button2 lib)
     data.h / data.cpp        hosted-JSON structs + parsing + fetch
+    ui.h / ui.cpp            display abstraction (Serial stubs until the
+                             Lite pinmap is confirmed — see below)
+    types.h                  Settings / Weather / Spotify / Capture types
+    timeutil.h / .cpp        ISO 8601 parsing + date math
+    store.h / .cpp           persistence (NVS + SD): settings, habits,
+                             captures, game saves
+    calendar.h / .cpp        Google Calendar style Day/Week/Month
+    content.h / .cpp         Digest, News, Homework, Flashcards, Habits
+    system_apps.h / .cpp     Weather, Capture, Settings, Control Center
+    spotify.h / .cpp         Spotify remote (Now Playing + queue)
+    games_a.h / .cpp         Chess, Sudoku, Solitaire, Minesweeper
+    games_b.h / .cpp         2048, Blackjack, Trail West, Pixel Pet, Poker
+    reader.h / .cpp          EPUB/TXT reader + WiFi book download
+    wifi_setup.h / .cpp      hotspot setup web page (first boot)
   docs/
     DESIGN.md                full locked design list
   data/
@@ -158,48 +196,91 @@ e-ink-firmware/
 
 ## Status — what is implemented vs TODO
 
-Implemented in this starter:
+**Compiles: YES.** `pio run` (PlatformIO Core 6.2.0, framework-arduinoespressif32
+~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — verified 2026-12-09
+01:11 UTC. `firmware.bin` 1,319,968 bytes; RAM 16.5% (54,028 / 327,680),
+Flash 38.7% (1,293,808 / 3,342,336). 12 compiler warnings, all reviewed
+and benign: 4× "possibly dangling reference" false positives on ArduinoJson
+`doc["x"] | ""` (values are copied into Strings while the document is
+alive), 4× int→int16_t narrowing on small screen coordinates, 2×
+`%02d` truncation warnings on time/date buffers, 1× `/*` inside a comment
+in the sketch. No errors. Build fixes along the way: two same-signature
+helpers made file-local (`rngNext()` in games_a/games_b, `inRect()` in
+games_a/system_apps), the Button2 library replaced by a local tap handler
+(`src/button.h` — Button2 is not in the PlatformIO registry), the
+LilyGo-EPD47 library dropped (not in the registry; nothing includes it),
+and `src/main.cpp` added because PlatformIO does not compile a `.ino`
+in a subfolder (the Arduino IDE sketch stays in `e-ink-display/`).
 
-- Display init (GxEPD2 / LilyGo EPD47 style), 540x960, full-refresh
-  discipline (full refresh every few page turns)
-- WiFi multi-network connect (Las Vegas + Rexburg placeholders), hotspot
-  setup mode stub
+Implemented:
+
+- Display abstraction (`src/ui.*`): every screen draws through `Ui::`.
+  The bodies are Serial-logging stubs until the Lite pinmap is
+  confirmed — **do not invent a display pinout**.
+- WiFi multi-network connect (Las Vegas + Rexburg, saved via hotspot
+  setup), hotspot setup web page with captive-portal DNS
+  (`src/wifi_setup.*`)
 - Hosted JSON fetch over HTTP, JSON parsing into Digest / Calendar /
-  Homework / News / Flashcards structs (`src/data.*`)
-- Home screen draw: iPhone-style status bar (time, battery, WiFi) + tiles
+  Homework / News / Flashcards / Weather / Spotify structs (`src/data.*`)
+- Home screen: iPhone-style status bar (time, battery, WiFi) + tiles
   in the locked order
-- Touch: tap tiles, tap right = next / tap left = back in Reader,
-  swipe detection stub
-- Reader: page mode + endless Scroll mode (tap/swipe up/down a couple of
-  lines), bottom shows page % + time left, font size from Settings
-- General timer: presets 5/15/25/45 + custom, on done the screen flashes
-  1 second and displays "Timer Done"
-- Power sleep: power button sleeps to the photo + time/date screen, no
-  auto timeout
+- Calendar: Day / Week / Month, time blocks sized by real start/end,
+  classes solid black, work hatched, other outlined, NOW line, tap an
+  event for details + before-class recap
+- Morning Digest (Classes → Homework → News), News (headlines +
+  1-line summary, ★ PHONE marking that persists), Homework (by due
+  date, replaces the Homework Tracker), Flashcards (Notion decks,
+  Shuffle / In Order, Got it / Still learning), Habits (Scripture /
+  Workout / Run / Read, week grid + streaks)
+- Weather app (separate, current + 5-day forecast)
+- Capture: on-screen QWERTY keyboard, notes queue for Notion sync
+- Settings: general Settings app + per-app settings; Control Center
+  (drag down from top right)
+- Reader: TXT books from the SD card, page + endless Scroll modes,
+  font size from Settings, page % + time left, progress saved per
+  book, WiFi book download to SD (streamed, 4 KB chunks)
+- General timer: presets 5/15/25/45 + custom, on done the screen
+  flashes 1 second and displays "Timer Done"
+- Spotify remote: Now Playing + queue display, play/pause/skip/volume
+  commands POSTed to the hosted relay
+- All 9 games with save-on-exit: Chess (full legal moves incl.
+  castling + en passant, vs-device AI), Sudoku (3 puzzles),
+  Solitaire (Klondike), Minesweeper, 2048, Blackjack, Trail West
+  (mini Oregon Trail), Pixel Pet (Tamagotchi), Poker (Texas Hold'em)
+- Power sleep: power button sleeps to the photo + time/date screen,
+  no auto timeout
 - Home circle: Home. io21 button: warm backlight on/off.
 - Battery: warn at 20%
-- Control Center: drag down from top right (WiFi, backlight, Refresh,
-  battery) — drawing + touch stub
-- Settings: general Settings + per-app settings stubs
 
-TODO (not implemented, design only — see `docs/DESIGN.md`):
+TODO (not implemented — see `docs/DESIGN.md`):
 
-- Spotify remote (Now Playing + queue) — needs Spotify auth / hosted relay
-- Games: Chess, Sudoku, Solitaire, Minesweeper, 2048, Blackjack,
-  Trail West, Pixel Pet, Poker — none implemented; save-progress design
-  is in `docs/DESIGN.md`
-- Calendar Day/Week/Month views and Google-Calendar-style time blocks
-  (data structs exist; drawing is a stub)
-- Morning Digest screen (order Classes → Homework → News)
-- Flashcards UI (decks from Notion, Shuffle / In Order)
-- Habits UI (Scripture, Workout, Run, Read)
-- News UI (headlines + 1-line summary, ★ PHONE marking)
-- Weather app
-- Capture: on-screen keyboard + sync to Notion later
-- Book download to SD card + EPUB parsing (book file handling)
-- WiFi hotspot setup web page (currently a stub)
-- Real sleep-photo image (`data/sleep-photo.jpg` — add the photo file;
-  do not commit personal photos unless you mean to)
+- **Display bring-up**: wire the GxEPD2 display object to the confirmed
+  Lite pinmap and swap the `Ui::` bodies from Serial logging to real
+  `display.*` calls. This is the one step that makes the firmware
+  install-ready. The constructor in `e-ink-display.ino` stays commented
+  out on purpose — do not guess the pins.
+- **Spotify relay server**: an endpoint at `HOSTED_BASE_URL/spotify-cmd`
+  that accepts the device's POST and drives Spotify. Without it,
+  commands are sent but nothing acts on them (the screen still shows
+  Now Playing + queue from the hosted JSON).
+- **EPUB deflate**: only STORED (uncompressed) EPUB entries open;
+  DEFLATED entries show "This EPUB uses compression this build cannot
+  open — convert to TXT". Most real EPUBs are deflated — add a
+  miniz/inflate implementation for full EPUB support. TXT always works.
+- **Time**: read the time/date from the PCF8563 RTC (synced by WiFi);
+  the sketch currently uses the hosted JSON's `generated_at`.
+- **Touch**: wire the GT911 touch controller to `onTouch()` /
+  `onSwipe()` and the capacitive Home circle.
+- **Power**: real deep sleep (`esp_deep_sleep_start`), wake on power
+  button / touch.
+- **Battery**: read the real % from the BQ27220 fuel gauge.
+- **Sleep photo**: real `data/sleep-photo.jpg` (add the photo file;
+  do not commit personal photos unless you mean to).
+- **Solitaire**: cards cannot be moved back out of a foundation onto
+  the tableau. **Chess**: promotion is always to queen. **Poker**:
+  the CPU only acts in response to the player (no independent
+  CPU-first betting round post-flop beyond a 25% check-raise).
 
-Do not treat this starter as install-ready firmware. It is the structure
-to build on.
+Do not treat this firmware as install-ready until the display
+bring-up above is done and it has been flashed and tested on the
+real Lite.

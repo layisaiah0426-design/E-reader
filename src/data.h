@@ -71,6 +71,10 @@ struct HostedData {
 // Returns true on success. On failure the previous data stays in place.
 bool fetchHostedData(HostedData &out);
 
+// Fetch the raw hosted JSON body (used by the Weather and Spotify
+// modules, which parse their own sections out of it).
+bool fetchHostedJson(String &out);
+
 // Fetch only the checked sections (Refresh checkbox picker).
 // Sections: "digest", "calendar", "homework", "news", "flashcards", "reader"
 bool fetchSelected(const std::vector<String> &sections, HostedData &out);

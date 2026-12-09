@@ -182,6 +182,17 @@ without asking him first.
   calculator, games, photo frame. It cannot replace calls, texts,
   maps, or camera — which is kind of the point.
 
+## Hosted JSON — extra sections (added with the firmware)
+
+- `weather`: location, condition, temp/high/low, humidity, wind,
+  updated_at, 5-day forecast — feeds the separate Weather app.
+- `spotify`: playing, track, position, volume, queue — feeds the
+  Spotify remote. Commands go back via POST to
+  `HOSTED_BASE_URL/spotify-cmd`; the server side of that relay is
+  still TODO.
+- EPUB: only STORED (uncompressed) entries open in this build;
+  DEFLATED entries show a "convert to TXT" message. TXT always works.
+
 ## What is NOT in v1
 
 - Clock app (removed — not necessary), separate Schedule screen

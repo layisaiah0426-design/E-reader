@@ -124,6 +124,27 @@ bool parseHostedJson(const String &json, HostedData &out) {
   return true;
 }
 
+bool fetchHostedJson(String &out) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("fetchHostedJson: WiFi not connected");
+    return false;
+  }
+  String url = String(HOSTED_BASE_URL) + HOSTED_DATA_PATH;
+  HTTPClient http;
+  http.setTimeout(FETCH_TIMEOUT_MS);
+  http.begin(url);
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.print("fetchHostedJson: HTTP ");
+    Serial.println(code);
+    http.end();
+    return false;
+  }
+  out = http.getString();
+  http.end();
+  return true;
+}
+
 bool fetchHostedData(HostedData &out) {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("fetchHostedData: WiFi not connected");

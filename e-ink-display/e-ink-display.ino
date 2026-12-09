@@ -1,11 +1,14 @@
 /*
- * e-ink-display.ino — starter firmware
+ * e-ink-display.ino — firmware for Isaiah's e-ink device
  * LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 4.7" ED047TC1 540x960
  *
- * STARTER skeleton, not finished firmware. Core plumbing is real;
- * most app screens are TODO stubs — see README.md and docs/DESIGN.md.
+ * App screens live in src/*.cpp and draw through Ui:: (see src/ui.h).
+ * The GxEPD2 display object is intentionally NOT wired yet — the Lite
+ * pinmap must be confirmed on first bring-up (see README.md). Until
+ * then Ui:: logs every draw to Serial, so the app logic (state, taps,
+ * saves, fetches) is fully exercised without a guessed pinout.
  *
- * Locked design (Dec 8, 2026):
+ * Locked design (Dec 8, 2026) — see docs/DESIGN.md:
  *  - Arduino framework, LilyGo-EPD47 / GxEPD2 style
  *  - Data: hosted JSON page, morning fetch + tap Refresh (checkbox picker)
  *  - WiFi: hotspot setup on phone, remembers Las Vegas + Rexburg
@@ -13,16 +16,33 @@
  *  - Home circle (capacitive): Home. io21: warm backlight on/off.
  *  - Reader: tap right/left, swipe, Settings font size, endless Scroll mode
  *  - Timer: general, presets 5/15/25/45 + custom, flash 1s + "Timer Done"
+ *  - Spotify: Now Playing + queue only, via hosted relay (server TODO)
+ *  - Games: 9 games, save progress when leaving
  */
 
 #include <Arduino.h>
 #include <GxEPD2_BW.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
-#include <Button2.h>
+
+#include "../src/button.h"
 
 #include "../src/config.h"
 #include "../src/data.h"
+#include "../src/types.h"
+#include "../src/ui.h"
+#include "../src/timeutil.h"
+#include "../src/store.h"
+#include "../src/calendar.h"
+#include "../src/content.h"
+#include "../src/system_apps.h"
+#include "../src/spotify.h"
+#include "../src/games_a.h"
+#include "../src/games_b.h"
+#include "../src/reader.h"
+#include "../src/wifi_setup.h"
+
+using namespace eink;
 
 // ---------------------------------------------------------------- display
 // GxEPD2 display driver for the ED047TC1 panel. The exact driver class
@@ -35,12 +55,12 @@
 //     GxEPD2_470_GDEY047T81(/*CS=*/5, /*DC=*/17, /*RST=*/16, /*BUSY=*/4));
 //
 // The display object is intentionally left to the first bring-up step
-// so a wrong pin guess is not baked in. All drawing in this file goes
-// through draw*() helpers that call display.* — wire `display` up in
-// setupDisplay() once the Lite pinmap is confirmed.
+// so a wrong pin guess is not baked in. All drawing goes through
+// Ui:: — wire `display` up in setupDisplay() once the Lite pinmap is
+// confirmed, then swap the Ui:: bodies from Serial logging to display.*.
 
 WiFiMulti wifiMulti;
-Button2 backlightButton(PIN_BUTTON_IO21);
+SimpleButton backlightButton(PIN_BUTTON_IO21);
 
 // ---------------------------------------------------------------- state
 enum class Screen {
@@ -48,41 +68,46 @@ enum class Screen {
   DIGEST,
   CALENDAR,
   HOMEWORK,
-  READER,
-  READING,   // inside a book
+  READER,       // book list + reading (reader module owns both)
   TIMER,
-  SPOTIFY,   // TODO
+  SPOTIFY,
   NEWS,
-  GAMES,     // TODO
+  GAMES_PICKER,
+  GAME,         // one of the 9 games is active (see activeGame)
   FLASHCARDS,
   HABITS,
-  WEATHER,   // TODO
-  CAPTURE,   // TODO
+  WEATHER,
+  CAPTURE,
   SETTINGS,
-  UPDATE_PICKER,  // Refresh checkbox picker
+  UPDATE_PICKER,
   CONTROL_CENTER,
   SLEEP_PHOTO,
 };
 
+enum class GameId {
+  NONE, CHESS, SUDOKU, SOLITAIRE, MINESWEEPER,
+  G2048, BLACKJACK, TRAIL_WEST, PIXEL_PET, POKER
+};
+
 static Screen currentScreen = Screen::HOME;
 static Screen previousScreen = Screen::HOME;
+static GameId activeGame = GameId::NONE;
 
 static eink::HostedData hosted;
 static bool hasData = false;
+static eink::WeatherData weather;
+static eink::Settings settings;
 
-// Reader state
-static int currentBookIndex = -1;
-static int currentPage = 0;
-static int totalPages = 0;
-static bool readerScrollMode = false;  // false = page mode, true = endless scroll
-static int readerScrollOffsetLines = 0;
-static uint8_t readerFontSize = 2;     // 1 = small, 2 = medium, 3 = large (Settings)
-static uint8_t pageTurnsSinceFullRefresh = 0;
+// Clock: TODO — read from the PCF8563 RTC (synced by WiFi) on bring-up.
+// Until then the time/date come from the hosted JSON's generated_at.
+static String currentTimeStr = "12:45 PM";
+static String todayKey = "2026-12-08";
 
 // Timer state
 static bool timerRunning = false;
 static uint32_t timerEndsAtMs = 0;
 static uint32_t timerTotalMs = 0;
+static uint32_t timerCustomMin = 10;
 
 // Backlight
 static bool backlightOn = false;
@@ -91,65 +116,80 @@ static bool backlightOn = false;
 static uint8_t batteryPercent = 100;
 static bool batteryWarned = false;
 
+// WiFi setup mode (first boot, no saved network in range)
+static bool setupMode = false;
+
+// Update picker state (Refresh checkbox picker)
+static const char *UPDATE_SECTIONS[6] = {"digest", "calendar", "homework", "news", "flashcards", "reader"};
+static const char *UPDATE_LABELS[6] = {"Digest", "Calendar", "Homework", "News", "Flashcards", "Reader"};
+static bool updateChecked[6] = {true, true, true, true, true, true};
+
+// Home tile layout (2 columns, locked order)
+struct TileDef { const char *title; Screen screen; };
+static const TileDef HOME_TILES[13] = {
+  {"Digest", Screen::DIGEST}, {"Calendar", Screen::CALENDAR},
+  {"Homework", Screen::HOMEWORK}, {"Reader", Screen::READER},
+  {"Timer", Screen::TIMER}, {"Spotify", Screen::SPOTIFY},
+  {"News", Screen::NEWS}, {"Games", Screen::GAMES_PICKER},
+  {"Flashcards", Screen::FLASHCARDS}, {"Habits", Screen::HABITS},
+  {"Weather", Screen::WEATHER}, {"Capture", Screen::CAPTURE},
+  {"Settings", Screen::SETTINGS},
+};
+
 // ---------------------------------------------------------------- forward decls
 void setupDisplay();
 void drawHome();
-void drawStatusBar();
-void drawDigest();
-void drawCalendar();
-void drawHomework();
-void drawReader();
-void drawReading();
 void drawTimer();
-void drawNews();
-void drawFlashcards();
-void drawHabits();
-void drawSettings();
+void drawGamesPicker();
 void drawUpdatePicker();
-void drawControlCenter();
 void drawSleepPhoto();
 void drawScreen(Screen s);
 void goHome();
 void sleepToPhoto();
 void toggleBacklight();
-void doFullRefreshIfDue();
 bool connectWiFi();
-void startHotspotSetup();  // TODO: real captive-portal setup page
 void morningFetch();
 void refreshSelected(const std::vector<String> &sections);
 void onTouch(int16_t x, int16_t y);
 void onSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2);
 void checkTimerDone();
 void warnBatteryIfLow();
+void saveActiveGame();
+void openGame(GameId g);
+void drawActiveGame();
+bool tapActiveGame(int16_t x, int16_t y);
+String gameStatus(GameId g);
 
 // ---------------------------------------------------------------- setup / loop
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\nE-ink Display — starter firmware");
-  Serial.println("LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 540x960");
+  Serial.println("\nE-ink Display — LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 540x960");
+
+  Store::begin();
+  settings = Store::loadSettings();
+  backlightOn = settings.backlightOn;
 
   setupDisplay();
 
   // Backlight button: io21, tap = warm backlight on/off.
-  backlightButton.setTapHandler([](Button2 &b) { toggleBacklight(); });
+  backlightButton.begin();
+  backlightButton.setTapHandler([]() { toggleBacklight(); });
   // TODO: wire the capacitive Home circle via the GT911 touch code
   // (home_button_pressed() / touchpad btn_state in the LilyGo BSP).
   // TODO: wire GT911 touch -> onTouch() / onSwipe().
 
-  // WiFi: remember Las Vegas home + Rexburg apartment.
-  if (strlen(WIFI_SSID_HOME) > 0) {
-    wifiMulti.addAP(WIFI_SSID_HOME, WIFI_PASS_HOME);
-  }
-  if (strlen(WIFI_SSID_REXBURG) > 0) {
-    wifiMulti.addAP(WIFI_SSID_REXBURG, WIFI_PASS_REXBURG);
-  }
+  contentInit(todayKey);
+  calendarInit(todayKey);
 
-  if (!connectWiFi()) {
-    // No saved WiFi, or none in range: hotspot setup on the phone.
-    startHotspotSetup();
-  } else {
+  // WiFi: saved networks first (hotspot setup module), then the
+  // config.h placeholders if they were filled in locally.
+  if (wifiSetupConnectSaved()) {
     morningFetch();
+  } else {
+    // No saved WiFi, or none in range: hotspot setup on the phone.
+    setupMode = true;
+    wifiSetupBegin();
   }
 
   drawScreen(Screen::HOME);
@@ -157,9 +197,29 @@ void setup() {
 
 void loop() {
   backlightButton.loop();
+
+  if (setupMode) {
+    wifiSetupLoop();
+    if (wifiSetupDone()) setupMode = false;  // restart follows in wifiSetupLoop
+    delay(50);
+    return;
+  }
+
   // TODO: poll GT911 touch here and call onTouch() / onSwipe().
   // TODO: poll power button -> sleepToPhoto().
   // TODO: RTC wake for the morning fetch (PCF8563).
+
+  static uint32_t lastSpotifyTickMs = 0;
+  if (millis() - lastSpotifyTickMs >= 1000) {
+    lastSpotifyTickMs = millis();
+    spotifyTick();
+  }
+  static uint32_t lastPetTickMs = 0;
+  if (millis() - lastPetTickMs >= 60000) {
+    lastPetTickMs = millis();
+    pixelPetTick(1);  // 1 minute of pet time
+  }
+
   checkTimerDone();
   warnBatteryIfLow();
   delay(50);
@@ -175,137 +235,91 @@ void setupDisplay() {
   Serial.println("setupDisplay: TODO — wire display object to Lite pinmap");
 }
 
-void doFullRefreshIfDue() {
-  // Partial refresh for a long time leaves ghosting / damage.
-  // Full refresh every few page turns.
-  pageTurnsSinceFullRefresh++;
-  if (pageTurnsSinceFullRefresh >= FULL_REFRESH_EVERY_N_TURNS) {
-    pageTurnsSinceFullRefresh = 0;
-    // TODO: display.display(true);  // full refresh
-    Serial.println("full refresh");
-  }
-}
-
 // ---------------------------------------------------------------- screens
-void drawStatusBar() {
-  // iPhone-style status bar on top: time (left), battery + WiFi (right).
-  // TODO: draw with display.* — time from RTC (PCF8563, synced by WiFi),
-  // battery % from the fuel gauge, WiFi icon when connected.
-  Serial.println("drawStatusBar: time | battery | WiFi (TODO: real draw)");
-}
-
 void drawHome() {
-  // Tiles only, in the locked order:
-  // Digest, Calendar, Homework, Reader, Timer, Spotify, News, Games,
-  // Flashcards, Habits, Weather, Capture, Settings.
-  // 2 big columns. No next-class / next-homework preview.
-  // TODO: draw tiles with display.* — each tile is a touch target that
-  // opens its screen (see onTouch()).
-  drawStatusBar();
-  Serial.println("drawHome: tiles (TODO: real draw)");
-}
-
-void drawDigest() {
-  // Morning Digest order: Classes, then Homework, then News.
-  // TODO: draw from hosted.digest.
-  drawStatusBar();
-  Serial.println("drawDigest: TODO");
-}
-
-void drawCalendar() {
-  // Google Calendar look: Day / Week / Month, time blocks sized by
-  // real start/end, classes solid black, work hatched, other outlined,
-  // NOW line on today. Tap an event = before-class recap.
-  // TODO: draw from hosted.calendar.
-  drawStatusBar();
-  Serial.println("drawCalendar: TODO");
-}
-
-void drawHomework() {
-  // By due date (earliest first), replaces the Homework Tracker.
-  // TODO: draw from hosted.homework (already sorted in data.cpp).
-  drawStatusBar();
-  Serial.println("drawHomework: TODO");
-}
-
-void drawReader() {
-  // Book list — books on the SD card in /books/, plus hosted books
-  // to download over WiFi (see README.md).
-  // TODO: list SD books, download hosted books on tap.
-  drawStatusBar();
-  Serial.println("drawReader: TODO");
-}
-
-void drawReading() {
-  // Inside a book.
-  // Page mode: tap right = next, tap left = back, swipe works.
-  // Scroll mode (endless): tap/swipe up/down moves a couple of lines.
-  // Bottom: page % + time left. Font size from Settings.
-  // TODO: real EPUB/TXT rendering from the SD card.
-  drawStatusBar();
-  Serial.print("drawReading: page ");
-  Serial.print(currentPage);
-  Serial.print(" / ");
-  Serial.print(totalPages);
-  Serial.print(readerScrollMode ? " scroll mode" : " page mode");
-  Serial.println(" (TODO: real render)");
+  // Tiles only, in the locked order, 2 big columns. No next-class /
+  // next-homework preview. iPhone-style status bar on top.
+  Ui::clear();
+  Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+  const int16_t tileW = (Ui::W - 36) / 2;
+  const int16_t tileH = 110;
+  for (int i = 0; i < 13; i++) {
+    int16_t x = 12 + (i % 2) * (tileW + 12);
+    int16_t y = Ui::CONTENT_Y + 8 + (i / 2) * (tileH + 10);
+    String sub = "";
+    if (HOME_TILES[i].screen == Screen::HOMEWORK && hasData) {
+      sub = String(hosted.homework.size()) + " due";
+    } else if (HOME_TILES[i].screen == Screen::NEWS && hasData) {
+      sub = String(hosted.news.size()) + " stories";
+    } else if (HOME_TILES[i].screen == Screen::READER && readerIsOpen()) {
+      sub = readerCurrentTitle();
+    }
+    Ui::tile(x, y, tileW, tileH, HOME_TILES[i].title, sub);
+  }
+  Ui::refresh(false);
 }
 
 void drawTimer() {
-  // General timer: presets 5/15/25/45 + custom minutes.
-  // On done: screen flashes 1 second and displays "Timer Done".
-  drawStatusBar();
-  Serial.println("drawTimer: TODO");
+  Ui::clear();
+  Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+  Ui::header("Timer");
+  if (timerRunning) {
+    uint32_t leftMs = timerEndsAtMs > millis() ? timerEndsAtMs - millis() : 0;
+    uint32_t leftMin = leftMs / 60000;
+    uint32_t leftSec = (leftMs / 1000) % 60;
+    String t = String(leftMin) + ":" + (leftSec < 10 ? "0" : "") + String(leftSec);
+    Ui::textCentered(0, 300, Ui::W, t, 3, true);
+    Ui::progressBar(60, 380, Ui::W - 120, 20,
+                    timerTotalMs > 0 ? 1.0f - (float)leftMs / (float)timerTotalMs : 0);
+    Ui::button(170, 440, 200, 56, "Stop");
+  } else {
+    Ui::text(12, Ui::CONTENT_Y + 60, "Presets:", 2, true);
+    int16_t x = 12;
+    for (int i = 0; i < 4; i++) {
+      String label = String(TIMER_PRESETS_MIN[i]) + " min";
+      Ui::button(x, Ui::CONTENT_Y + 90, 120, 52, label);
+      x += 132;
+    }
+    Ui::button(12, Ui::CONTENT_Y + 160, 200, 52,
+               "Custom: " + String(timerCustomMin) + " min");
+    Ui::footerHint("Tap a preset to start. Custom adds 5 min per tap.");
+  }
+  Ui::refresh(false);
 }
 
-void drawNews() {
-  // Ground News Last 24: headlines + 1-line summary.
-  // Tap a headline to mark ★ PHONE (read further on phone).
-  // TODO: draw from hosted.news; tapping toggles NewsItem.phone and
-  // syncs the mark back on the next fetch.
-  drawStatusBar();
-  Serial.println("drawNews: TODO");
-}
-
-void drawFlashcards() {
-  // Decks from Notion, per class. Shuffle and In Order options.
-  // Tap to flip, Got it drops a card, Still learning recycles it.
-  // TODO: draw from hosted.flashcards.
-  drawStatusBar();
-  Serial.println("drawFlashcards: TODO");
-}
-
-void drawHabits() {
-  // Habits: Scripture, Workout, Run, Read.
-  // Today checklist + Mon-Sun week grid + streaks.
-  // TODO: draw + persist checks (SD card / hosted sync).
-  drawStatusBar();
-  Serial.println("drawHabits: TODO");
-}
-
-void drawSettings() {
-  // General Settings app + per-app settings (in each app's own ⚙).
-  // Lots of easy custom options: font size, backlight, refresh,
-  // reading mode, timer presets, home order — all just taps.
-  drawStatusBar();
-  Serial.println("drawSettings: TODO");
+void drawGamesPicker() {
+  Ui::clear();
+  Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+  Ui::header("Games");
+  struct Row { const char *name; GameId id; };
+  static const Row rows[9] = {
+    {"Chess", GameId::CHESS}, {"Sudoku", GameId::SUDOKU},
+    {"Solitaire", GameId::SOLITAIRE}, {"Minesweeper", GameId::MINESWEEPER},
+    {"2048", GameId::G2048}, {"Blackjack", GameId::BLACKJACK},
+    {"Trail West", GameId::TRAIL_WEST}, {"Pixel Pet", GameId::PIXEL_PET},
+    {"Poker", GameId::POKER},
+  };
+  for (int i = 0; i < 9; i++) {
+    int16_t y = Ui::CONTENT_Y + 60 + i * 86;
+    Ui::button(12, y, Ui::W - 24, 72, rows[i].name);
+    Ui::text(24, y + 44, gameStatus(rows[i].id), 1);
+  }
+  Ui::footerHint("Progress saves when you leave a game.");
+  Ui::refresh(false);
 }
 
 void drawUpdatePicker() {
-  // Refresh checkbox picker: Digest, Calendar, Homework, News,
-  // Flashcards, Reader — each with last-updated time. Tick what you
-  // want, hit Update, fetch just those. Select all / Clear.
-  // TODO: draw checkboxes + Update button; on Update call
-  // refreshSelected() with the checked sections.
-  drawStatusBar();
-  Serial.println("drawUpdatePicker: TODO");
-}
-
-void drawControlCenter() {
-  // Drag down from top right: WiFi, backlight, Refresh, battery.
-  // TODO: draw toggles; drag-down gesture detected in onSwipe().
-  drawStatusBar();
-  Serial.println("drawControlCenter: TODO");
+  // Refresh checkbox picker: tick what you want, hit Update.
+  Ui::clear();
+  Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+  Ui::header("Update");
+  for (int i = 0; i < 6; i++) {
+    Ui::checkbox(16, Ui::CONTENT_Y + 60 + i * 52, UPDATE_LABELS[i], updateChecked[i]);
+  }
+  Ui::button(12, Ui::CONTENT_Y + 60 + 6 * 52 + 20, 150, 52, "Select all");
+  Ui::button(174, Ui::CONTENT_Y + 60 + 6 * 52 + 20, 120, 52, "Clear");
+  Ui::button(306, Ui::CONTENT_Y + 60 + 6 * 52 + 20, 150, 52, "Update");
+  Ui::refresh(false);
 }
 
 void drawSleepPhoto() {
@@ -313,58 +327,147 @@ void drawSleepPhoto() {
   // 540x960, 16 grey, with time/date on top. Tap / Power wakes.
   // The photo file is data/sleep-photo.jpg — add it locally, it is
   // not in this repo. TODO: load from SD card and draw it.
+  Ui::clear();
+  Ui::textCentered(0, 24, Ui::W, currentTimeStr, 3, true);
+  Ui::textCentered(0, 60, Ui::W, todayKey, 2);
+  Ui::textCentered(0, Ui::H - 60, Ui::W, "tap to wake", 1);
   Serial.println("drawSleepPhoto: TODO — load sleep-photo.jpg from SD");
+  Ui::refresh(true);
+}
+
+void drawActiveGame() {
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  switch (activeGame) {
+    case GameId::CHESS: chessDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::SUDOKU: sudokuDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::SOLITAIRE: solitaireDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::MINESWEEPER: minesweeperDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::G2048: game2048Draw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::BLACKJACK: blackjackDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::TRAIL_WEST: trailWestDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::PIXEL_PET: pixelPetDraw(currentTimeStr, batteryPercent, wifi); break;
+    case GameId::POKER: pokerDraw(currentTimeStr, batteryPercent, wifi); break;
+    default: drawGamesPicker(); break;
+  }
+}
+
+String gameStatus(GameId g) {
+  switch (g) {
+    case GameId::CHESS: return chessStatus();
+    case GameId::SUDOKU: return sudokuStatus();
+    case GameId::SOLITAIRE: return solitaireStatus();
+    case GameId::MINESWEEPER: return minesweeperStatus();
+    case GameId::G2048: return game2048Status();
+    case GameId::BLACKJACK: return blackjackStatus();
+    case GameId::TRAIL_WEST: return trailWestStatus();
+    case GameId::PIXEL_PET: return pixelPetStatus();
+    case GameId::POKER: return pokerStatus();
+    default: return String("");
+  }
+}
+
+void saveActiveGame() {
+  switch (activeGame) {
+    case GameId::CHESS: chessSave(); break;
+    case GameId::SUDOKU: sudokuSave(); break;
+    case GameId::SOLITAIRE: solitaireSave(); break;
+    case GameId::MINESWEEPER: minesweeperSave(); break;
+    case GameId::G2048: game2048Save(); break;
+    case GameId::BLACKJACK: blackjackSave(); break;
+    case GameId::TRAIL_WEST: trailWestSave(); break;
+    case GameId::PIXEL_PET: pixelPetSave(); break;
+    case GameId::POKER: pokerSave(); break;
+    default: break;
+  }
+}
+
+bool loadGameInto(GameId g) {
+  switch (g) {
+    case GameId::CHESS: return chessLoad();
+    case GameId::SUDOKU: return sudokuLoad();
+    case GameId::SOLITAIRE: return solitaireLoad();
+    case GameId::MINESWEEPER: return minesweeperLoad();
+    case GameId::G2048: return game2048Load();
+    case GameId::BLACKJACK: return blackjackLoad();
+    case GameId::TRAIL_WEST: return trailWestLoad();
+    case GameId::PIXEL_PET: return pixelPetLoad();
+    case GameId::POKER: return pokerLoad();
+    default: return false;
+  }
+}
+
+void openGame(GameId g) {
+  activeGame = g;
+  if (!loadGameInto(g)) {
+    switch (g) {
+      case GameId::CHESS: chessNewGame(); break;
+      case GameId::SUDOKU: sudokuNewGame(); break;
+      case GameId::SOLITAIRE: solitaireNewGame(); break;
+      case GameId::MINESWEEPER: minesweeperNewGame(); break;
+      case GameId::G2048: game2048NewGame(); break;
+      case GameId::BLACKJACK: blackjackNewGame(); break;
+      case GameId::TRAIL_WEST: trailWestNewGame(); break;
+      case GameId::PIXEL_PET: pixelPetNewGame(); break;
+      case GameId::POKER: pokerNewGame(); break;
+      default: break;
+    }
+  }
+  drawScreen(Screen::GAME);
+}
+
+bool tapActiveGame(int16_t x, int16_t y) {
+  switch (activeGame) {
+    case GameId::CHESS: return chessTap(x, y);
+    case GameId::SUDOKU: return sudokuTap(x, y);
+    case GameId::SOLITAIRE: return solitaireTap(x, y);
+    case GameId::MINESWEEPER: return minesweeperTap(x, y);
+    case GameId::G2048: return game2048Tap(x, y);
+    case GameId::BLACKJACK: return blackjackTap(x, y);
+    case GameId::TRAIL_WEST: return trailWestTap(x, y);
+    case GameId::PIXEL_PET: return pixelPetTap(x, y);
+    case GameId::POKER: return pokerTap(x, y);
+    default: return false;
+  }
 }
 
 void drawScreen(Screen s) {
   previousScreen = currentScreen;
   currentScreen = s;
+  bool wifi = WiFi.status() == WL_CONNECTED;
   switch (s) {
-    case Screen::HOME:           drawHome(); break;
-    case Screen::DIGEST:         drawDigest(); break;
-    case Screen::CALENDAR:       drawCalendar(); break;
-    case Screen::HOMEWORK:       drawHomework(); break;
-    case Screen::READER:         drawReader(); break;
-    case Screen::READING:        drawReading(); break;
-    case Screen::TIMER:          drawTimer(); break;
-    case Screen::SPOTIFY:
-      // TODO: Spotify remote — Now Playing + queue, no playlists.
-      // Needs Spotify auth / hosted relay; phone still plays music.
-      Serial.println("Spotify: TODO");
-      break;
-    case Screen::NEWS:           drawNews(); break;
-    case Screen::GAMES:
-      // TODO: 9 games — Chess, Sudoku, Solitaire, Minesweeper, 2048,
-      // Blackjack, Trail West, Pixel Pet, Poker. Save progress when
-      // leaving a game. None implemented in this starter.
-      Serial.println("Games: TODO");
-      break;
-    case Screen::FLASHCARDS:     drawFlashcards(); break;
-    case Screen::HABITS:         drawHabits(); break;
-    case Screen::WEATHER:
-      // TODO: separate Weather app.
-      Serial.println("Weather: TODO");
-      break;
-    case Screen::CAPTURE:
-      // TODO: type a short note on the on-screen keyboard, sync to
-      // Notion later.
-      Serial.println("Capture: TODO");
-      break;
-    case Screen::SETTINGS:       drawSettings(); break;
-    case Screen::UPDATE_PICKER:  drawUpdatePicker(); break;
-    case Screen::CONTROL_CENTER: drawControlCenter(); break;
-    case Screen::SLEEP_PHOTO:    drawSleepPhoto(); break;
+    case Screen::HOME: drawHome(); break;
+    case Screen::DIGEST: digestDraw(hosted, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::CALENDAR: calendarDraw(hosted.calendar, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::HOMEWORK: homeworkDraw(hosted.homework, todayKey, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::READER: readerDraw(currentTimeStr, batteryPercent, wifi); break;
+    case Screen::TIMER: drawTimer(); break;
+    case Screen::SPOTIFY: spotifyDraw(currentTimeStr, batteryPercent, wifi); break;
+    case Screen::NEWS: newsDraw(hosted.news, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::GAMES_PICKER: drawGamesPicker(); break;
+    case Screen::GAME: drawActiveGame(); break;
+    case Screen::FLASHCARDS: flashcardsDraw(hosted.flashcards, settings, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::HABITS: habitsDraw(todayKey, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::WEATHER: weatherDraw(weather, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::CAPTURE: captureDraw(currentTimeStr, batteryPercent, wifi); break;
+    case Screen::SETTINGS: settingsDraw(settings, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::UPDATE_PICKER: drawUpdatePicker(); break;
+    case Screen::CONTROL_CENTER: controlCenterDraw(wifi, WiFi.SSID(), batteryPercent, settings); break;
+    case Screen::SLEEP_PHOTO: drawSleepPhoto(); break;
   }
 }
 
-void goHome() { drawScreen(Screen::HOME); }
+void goHome() {
+  if (currentScreen == Screen::GAME) saveActiveGame();
+  if (currentScreen == Screen::READER && readerIsOpen()) readerCloseBook();
+  drawScreen(Screen::HOME);
+}
 
 // ---------------------------------------------------------------- power / sleep
 void sleepToPhoto() {
   // Power button: sleep to the photo + time/date picture frame.
   // NO auto timeout — this is only called from the power button.
-  // E-ink holds the last image with no power, so a book page (or any
-  // screen) stays visible until the power button is pressed.
+  if (currentScreen == Screen::GAME) saveActiveGame();
+  if (readerIsOpen()) readerCloseBook();
   drawScreen(Screen::SLEEP_PHOTO);
   // TODO: deep sleep (esp_deep_sleep_start), wake on power button /
   // touch. Keep the photo on screen while asleep.
@@ -374,6 +477,8 @@ void sleepToPhoto() {
 // ---------------------------------------------------------------- backlight
 void toggleBacklight() {
   backlightOn = !backlightOn;
+  settings.backlightOn = backlightOn;
+  Store::saveSettings(settings);
   // TODO: analogWrite / LEDC on PIN_BACKLIGHT_EN, warm front light.
   Serial.print("backlight ");
   Serial.println(backlightOn ? "on" : "off");
@@ -392,15 +497,6 @@ bool connectWiFi() {
   return false;
 }
 
-void startHotspotSetup() {
-  // TODO: real captive-portal setup page.
-  // First boot with no saved WiFi: device starts AP "EINK-SETUP",
-  // user joins it on their phone, enters home WiFi (+ Rexburg),
-  // device saves both and restarts.
-  Serial.println("startHotspotSetup: TODO — AP EINK-SETUP + setup page");
-  WiFi.softAP(SETUP_AP_SSID, SETUP_AP_PASS);
-}
-
 // ---------------------------------------------------------------- data fetch
 void morningFetch() {
   Serial.println("morningFetch: fetching hosted JSON…");
@@ -408,6 +504,17 @@ void morningFetch() {
   if (eink::fetchHostedData(fresh)) {
     hosted = fresh;
     hasData = true;
+    if (fresh.generatedAt.length() >= 10) {
+      todayKey = fresh.generatedAt.substring(0, 10);
+      contentInit(todayKey);
+      calendarInit(todayKey);
+    }
+    // Weather + Spotify parse their own sections out of the raw JSON.
+    String raw;
+    if (eink::fetchHostedJson(raw)) {
+      weather = parseWeatherJson(raw);
+      spotifyUpdateFromHosted(parseSpotifyJson(raw));
+    }
     Serial.println("morningFetch: ok");
   } else {
     Serial.println("morningFetch: failed — keeping last data");
@@ -418,6 +525,11 @@ void refreshSelected(const std::vector<String> &sections) {
   Serial.println("refreshSelected: fetching checked sections…");
   if (eink::fetchSelected(sections, hosted)) {
     hasData = true;
+    String raw;
+    if (eink::fetchHostedJson(raw)) {
+      weather = parseWeatherJson(raw);
+      spotifyUpdateFromHosted(parseSpotifyJson(raw));
+    }
     Serial.println("refreshSelected: ok");
   } else {
     Serial.println("refreshSelected: failed — keeping last data");
@@ -427,93 +539,222 @@ void refreshSelected(const std::vector<String> &sections) {
 // ---------------------------------------------------------------- touch
 void onTouch(int16_t x, int16_t y) {
   // Capacitive Home circle: tap it = Home (any screen).
-  // (Home circle is below the panel; y is in panel coordinates in the
-  // real touch code — check the GT911 / BSP home-button reporting.)
   // TODO: check home_button_pressed() first, then handle the tap.
 
   if (currentScreen == Screen::SLEEP_PHOTO) {
-    // Tap to wake from the photo.
-    goHome();
+    goHome();  // tap to wake from the photo
     return;
   }
 
-  if (currentScreen == Screen::READING) {
-    // Tap right = next, tap left = back. In scroll mode, tap up/down
-    // moves a couple of lines instead of a full page.
-    if (readerScrollMode) {
-      if (y < DISPLAY_HEIGHT / 2) readerScrollOffsetLines -= 2;
-      else readerScrollOffsetLines += 2;
-      if (readerScrollOffsetLines < 0) readerScrollOffsetLines = 0;
+  // Bottom nav bar: Back / Home / Refresh.
+  if (y >= Ui::H - Ui::NAV_BAR_H) {
+    if (x < Ui::W / 3) {
+      // Back: leave a game (saving it) or a book, else Home.
+      if (currentScreen == Screen::GAME) { saveActiveGame(); drawScreen(Screen::GAMES_PICKER); return; }
+      if (currentScreen == Screen::READER && readerIsOpen()) { readerCloseBook(); readerDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED); return; }
+      goHome();
+    } else if (x < 2 * Ui::W / 3) {
+      goHome();
     } else {
-      if (x >= DISPLAY_WIDTH / 2) {
-        if (currentPage < totalPages - 1) currentPage++;
-      } else {
-        if (currentPage > 0) currentPage--;
-      }
-      doFullRefreshIfDue();
+      drawScreen(Screen::UPDATE_PICKER);
     }
-    drawReading();
     return;
   }
 
-  // TODO: home tile hit-testing, calendar event tap = before-class
-  // recap, news tap = ★ PHONE toggle, etc.
-  Serial.print("onTouch: ");
-  Serial.print(x);
-  Serial.print(", ");
-  Serial.println(y);
+  switch (currentScreen) {
+    case Screen::HOME: {
+      const int16_t tileW = (Ui::W - 36) / 2;
+      const int16_t tileH = 110;
+      for (int i = 0; i < 13; i++) {
+        int16_t tx = 12 + (i % 2) * (tileW + 12);
+        int16_t ty = Ui::CONTENT_Y + 8 + (i / 2) * (tileH + 10);
+        if (x >= tx && x < tx + tileW && y >= ty && y < ty + tileH) {
+          drawScreen(HOME_TILES[i].screen);
+          return;
+        }
+      }
+      break;
+    }
+    case Screen::DIGEST:
+      if (digestTap(x, y, hosted)) drawScreen(Screen::DIGEST);
+      break;
+    case Screen::CALENDAR:
+      if (calendarTap(x, y, hosted.calendar)) drawScreen(Screen::CALENDAR);
+      break;
+    case Screen::HOMEWORK:
+      break;  // list only, no taps yet
+    case Screen::READER:
+      if (readerTap(x, y, settings)) drawScreen(Screen::READER);
+      break;
+    case Screen::TIMER: {
+      if (timerRunning) {
+        if (x >= 170 && x < 370 && y >= 440 && y < 496) {
+          timerRunning = false;
+          drawTimer();
+        }
+      } else {
+        int16_t bx = 12;
+        for (int i = 0; i < 4; i++) {
+          if (x >= bx && x < bx + 120 && y >= Ui::CONTENT_Y + 90 && y < Ui::CONTENT_Y + 142) {
+            timerTotalMs = (uint32_t)TIMER_PRESETS_MIN[i] * 60UL * 1000UL;
+            timerEndsAtMs = millis() + timerTotalMs;
+            timerRunning = true;
+            drawTimer();
+            return;
+          }
+          bx += 132;
+        }
+        if (x >= 12 && x < 212 && y >= Ui::CONTENT_Y + 160 && y < Ui::CONTENT_Y + 212) {
+          timerTotalMs = timerCustomMin * 60UL * 1000UL;
+          timerEndsAtMs = millis() + timerTotalMs;
+          timerRunning = true;
+          timerCustomMin += 5;  // next custom tap adds 5 min
+          drawTimer();
+        }
+      }
+      break;
+    }
+    case Screen::SPOTIFY:
+      if (!spotifyTap(x, y)) {
+        // The Refresh button (shown only when nothing is playing) is
+        // not handled by the module: re-fetch hosted data then.
+        if (!spotifyState().playing) {
+          morningFetch();
+          drawScreen(Screen::SPOTIFY);
+        }
+      } else {
+        drawScreen(Screen::SPOTIFY);
+      }
+      break;
+    case Screen::NEWS:
+      if (newsTap(x, y, hosted.news)) drawScreen(Screen::NEWS);
+      break;
+    case Screen::GAMES_PICKER: {
+      static const GameId ids[9] = {GameId::CHESS, GameId::SUDOKU, GameId::SOLITAIRE,
+        GameId::MINESWEEPER, GameId::G2048, GameId::BLACKJACK,
+        GameId::TRAIL_WEST, GameId::PIXEL_PET, GameId::POKER};
+      for (int i = 0; i < 9; i++) {
+        int16_t ry = Ui::CONTENT_Y + 60 + i * 86;
+        if (y >= ry && y < ry + 72 && x >= 12 && x < Ui::W - 12) {
+          openGame(ids[i]);
+          return;
+        }
+      }
+      break;
+    }
+    case Screen::GAME:
+      if (tapActiveGame(x, y)) drawScreen(Screen::GAME);
+      break;
+    case Screen::FLASHCARDS:
+      if (flashcardsTap(x, y, hosted.flashcards, settings)) {
+        settings = Store::loadSettings();  // mode may have changed
+        drawScreen(Screen::FLASHCARDS);
+      }
+      break;
+    case Screen::HABITS:
+      if (habitsTap(x, y, todayKey)) drawScreen(Screen::HABITS);
+      break;
+    case Screen::WEATHER:
+      break;
+    case Screen::CAPTURE: {
+      // created ISO: today + current time (RTC TODO — date only is fine).
+      String iso = todayKey + "T12:00:00-07:00";
+      if (captureTap(x, y, iso)) drawScreen(Screen::CAPTURE);
+      else captureDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+      break;
+    }
+    case Screen::SETTINGS:
+      if (settingsTap(x, y, settings)) {
+        settings = Store::loadSettings();
+        drawScreen(Screen::SETTINGS);
+      }
+      break;
+    case Screen::UPDATE_PICKER: {
+      int16_t baseY = Ui::CONTENT_Y + 60;
+      for (int i = 0; i < 6; i++) {
+        int16_t ry = baseY + i * 52;
+        if (y >= ry && y < ry + 40 && x >= 16 && x < Ui::W - 16) {
+          updateChecked[i] = !updateChecked[i];
+          drawUpdatePicker();
+          return;
+        }
+      }
+      int16_t by = baseY + 6 * 52 + 20;
+      if (y >= by && y < by + 52) {
+        if (x >= 12 && x < 162) {
+          for (int i = 0; i < 6; i++) updateChecked[i] = true;
+          drawUpdatePicker();
+        } else if (x >= 174 && x < 294) {
+          for (int i = 0; i < 6; i++) updateChecked[i] = false;
+          drawUpdatePicker();
+        } else if (x >= 306 && x < 456) {
+          std::vector<String> sections;
+          for (int i = 0; i < 6; i++) if (updateChecked[i]) sections.push_back(UPDATE_SECTIONS[i]);
+          if (!sections.empty()) refreshSelected(sections);
+          goHome();
+        }
+      }
+      break;
+    }
+    case Screen::CONTROL_CENTER: {
+      bool refreshPressed = false, wifiTogglePressed = false;
+      if (controlCenterTap(x, y, settings, refreshPressed, wifiTogglePressed)) {
+        settings = Store::loadSettings();
+        if (refreshPressed) drawScreen(Screen::UPDATE_PICKER);
+        else if (wifiTogglePressed) {
+          if (WiFi.status() == WL_CONNECTED) WiFi.disconnect();
+          else connectWiFi();
+          drawScreen(Screen::CONTROL_CENTER);
+        } else {
+          drawScreen(Screen::CONTROL_CENTER);
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
 }
 
 void onSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2) {
   // Drag down from top right = Control Center.
-  if (y2 > y1 + 80 && x1 > DISPLAY_WIDTH * 3 / 4 && y1 < 80) {
+  if (y2 > y1 + 80 && x1 > Ui::W * 3 / 4 && y1 < 80) {
     drawScreen(Screen::CONTROL_CENTER);
     return;
   }
-  if (currentScreen == Screen::READING) {
-    if (readerScrollMode) {
-      // Swipe up/down moves a couple of lines.
-      if (y2 < y1) readerScrollOffsetLines += 2;
-      else if (readerScrollOffsetLines >= 2) readerScrollOffsetLines -= 2;
-    } else {
-      // Swipe left = next page, swipe right = back.
-      if (x2 < x1 - 40 && currentPage < totalPages - 1) currentPage++;
-      if (x2 > x1 + 40 && currentPage > 0) currentPage--;
-      doFullRefreshIfDue();
-    }
-    drawReading();
+  if (currentScreen == Screen::CALENDAR) {
+    if (calendarSwipe(x1, y1, x2, y2)) drawScreen(Screen::CALENDAR);
     return;
   }
-  // TODO: swipe between Calendar Day/Week/Month, etc.
-  Serial.println("onSwipe: TODO");
+  if (currentScreen == Screen::READER) {
+    if (readerSwipe(x1, y1, x2, y2, settings)) drawScreen(Screen::READER);
+    return;
+  }
+  Serial.println("onSwipe: unhandled");
 }
 
 // ---------------------------------------------------------------- timer
-void startTimer(uint32_t minutes) {
-  timerTotalMs = minutes * 60UL * 1000UL;
-  timerEndsAtMs = millis() + timerTotalMs;
-  timerRunning = true;
-  drawTimer();
-}
-
 void checkTimerDone() {
   if (!timerRunning) return;
   if ((int32_t)(millis() - timerEndsAtMs) >= 0) {
     timerRunning = false;
     // On done: screen flashes 1 second and displays "Timer Done".
-    // TODO: full-refresh flash (black, 1s, back) + draw "Timer Done".
-    Serial.println("Timer Done (flash 1s — TODO: real flash)");
-    drawTimer();
+    if (settings.timerFlashOnDone) Ui::flashBlack(1000);
+    Ui::clear();
+    Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+    Ui::textCentered(0, Ui::H / 2 - 20, Ui::W, "Timer Done", 3, true);
+    Ui::refresh(true);
+    Serial.println("Timer Done");
   }
 }
 
 // ---------------------------------------------------------------- battery
 void warnBatteryIfLow() {
   // TODO: read real % from the BQ27220 fuel gauge.
-  if (batteryPercent <= BATTERY_WARN_PERCENT && !batteryWarned) {
+  if (batteryPercent <= settings.batteryWarnPercent && !batteryWarned) {
     batteryWarned = true;
     Serial.println("Battery low (20%) — charge soon");
     // TODO: show a low-battery notice on screen.
   }
-  if (batteryPercent > BATTERY_WARN_PERCENT) batteryWarned = false;
+  if (batteryPercent > settings.batteryWarnPercent) batteryWarned = false;
 }
