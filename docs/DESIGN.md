@@ -1,0 +1,192 @@
+# Locked Design — E-ink Display (Dec 8, 2026)
+
+This is the design the firmware in this repo is built to. It was locked
+in conversation with Isaiah on Dec 8, 2026. Do not change a locked item
+without asking him first.
+
+## Hardware
+
+- LILYGO T5 E-Paper S3 Pro Lite [K273], $71.31, ordered Dec 6, 2026.
+  Shipped Dec 8, 2026 via Yun Express, tracking YT2634201400339796,
+  to Las Vegas (5320 W Cool Dawn Ct). Total $83.66 + $0.84 fee.
+- ESP32-S3-WROOM-1, 16 MB flash / 8 MB PSRAM, WiFi + BLE 5.
+- 4.7" ED047TC1 e-paper, 540 x 960, 16 grey levels, GT911 touch.
+- 1500 mAh battery, MagSafe + USB-C charging, TF/microSD slot.
+- Warm-toned backlight, anti-glare glass, metal body.
+- No GPS, no LoRa on the Lite.
+- Buttons: RST, BOOT (GPIO 0 / io0), io21. Capacitive Home circle
+  below the screen. Side power button.
+- E-ink refresh: full refresh every few page turns (partial refresh
+  for a long time leaves ghosting / can cause irreversible damage).
+  ~0.5–1 s per refresh.
+
+## Framework
+
+- Plain Arduino (LilyGo-EPD47 / GxEPD2 style). Isaiah does not want to
+  touch the code now; Arduino was picked as easiest for the builder,
+  and for Isaiah to learn later if he wants.
+
+## Data — how it gets data
+
+- **Hosted page the assistant updates.** The device fetches one JSON
+  file over WiFi. No Canvas / Google / Spotify / Ground News logins or
+  tokens on the device.
+- Fetch: **each morning + tap Refresh**.
+- Refresh opens a **checkbox picker**: Digest, Calendar, Homework,
+  News, Flashcards, Reader — each with last-updated time. Tick what
+  you want, hit Update, fetch just those. Select all / Clear.
+- Morning fetch gets everything.
+
+## WiFi
+
+- First-time setup: **hotspot on the phone** — device makes its own
+  WiFi, join it on the phone, type the home WiFi there.
+- Remembers **both** Las Vegas home WiFi and Rexburg apartment WiFi,
+  connects to whichever it sees.
+- Campus WiFi usually needs a login page the device cannot do — on
+  campus it keeps the last download and updates back on apartment
+  WiFi or a phone hotspot.
+
+## Power / sleep / off screen
+
+- Power button: off shows the **Isaiah + Shelby snow photo** (full
+  bleed, 540x960, 16 grey) **+ time/date** on top, as a picture frame.
+- **No auto timeout** to the photo. If he is reading a book and leaves
+  and comes back the next day, it is still on the book — e-ink holds
+  the image with no power.
+- Tap / Power wakes from the photo.
+
+## Buttons
+
+- Power: off to photo, wake.
+- Home circle (capacitive, below screen): Home.
+- io21 button: **warm backlight on/off**.
+- RST: reset only (if it freezes). BOOT / io0: flashing code only.
+  Neither is a daily button.
+
+## Home screen
+
+- iPhone-style status bar on top: time, battery, WiFi.
+- Then **tiles only**, 2 big columns, no next-class / next-homework
+  preview.
+- Order (locked, keep): Digest, Calendar, Homework, Reader, Timer,
+  Spotify, News, Games, Flashcards, Habits, Weather, Capture, Settings.
+
+## Control Center
+
+- Drag down from the **top right**, like Apple: WiFi, backlight,
+  Refresh, battery.
+
+## Settings
+
+- General **Settings app** + **per-app settings** inside each app.
+- Lots of easy custom options: font size, backlight, refresh, reading
+  mode, timer presets, home order — all just taps, no code.
+
+## Morning Digest
+
+- Order: **Classes, then Homework, then News**.
+
+## Calendar
+
+- Looks like the **Google Calendar app**, with all that has:
+  Day / Week / Month, week strip on top, hourly timeline, classes /
+  work / other events as time blocks sized by real start/end, classes
+  solid black, work hatched, other outlined, NOW line on today.
+- **Clickable events** — tap an event for its details.
+- Tap a class event = **before-class recap** (key points from last
+  lecture, from Notion / Granola notes).
+
+## Homework
+
+- Listed **by due date** (earliest first).
+- **Replaces the Homework Tracker** — one place for homework, on the
+  device, no separate tracker.
+
+## Reader
+
+- Books live on the **TF card** in `/books/`.
+- New books: send the book file to the assistant, it is hosted, the
+  device downloads it over WiFi to the SD card on the next Refresh.
+- Page mode: **tap right = next, tap left = back, swipe works**.
+- **Endless Scroll mode**: tap / swipe up and down moves a couple of
+  lines, no full page turns.
+- **Font size changeable in Settings.**
+- Bottom of the page shows **page % + time left** (in chapter/book).
+
+## Spotify
+
+- Remote only — phone still plays the music, device controls it.
+- **Now Playing + queue only.** No playlists (that was tried, then
+  scratched).
+- Shows track, play/pause, skip, volume.
+
+## News
+
+- Ground News **Last 24** recap, updated daily.
+- **Headlines + a 1-line summary** per story — enough to decide in
+  2 seconds if it is worth reading on the phone.
+- Tap a headline to mark **★ PHONE** (read further on phone).
+- Ground News has no public API — the assistant pulls the headlines
+  and puts them on the hosted page.
+
+## Timer (was Focus Timer)
+
+- **General timer**, not just Pomodoro.
+- Presets **5, 15, 25, 45 minutes + custom minutes**.
+- When done: screen **flashes for 1 second** and displays
+  **"Timer Done"**. No speaker, so visual only.
+
+## Flashcards
+
+- Decks **from Notion, per class** (e.g. PHIL 110 vocab, PH 101
+  radioactivity, REL 351 atheism & humanism).
+- **Shuffle and In Order options.**
+- Tap to flip, Got it drops a card, Still learning recycles it,
+  with memory tricks.
+
+## Habits
+
+- Habits: **Scripture, Workout, Run, Read**.
+- Today checklist + Mon–Sun week grid + streaks.
+
+## Games
+
+- Games app: tap it, pick from 9 playable, turn-based games:
+  **Chess** (vs device), **Sudoku**, **Solitaire**, **Minesweeper**,
+  **2048**, **Blackjack**, **Trail West** (mini Oregon Trail — buy
+  supplies, travel, hunt, river crossings, random events),
+  **Pixel Pet** (Tamagotchi-style pixel pet — feed, play, clean,
+  stats drift over time), **Poker** (Texas Hold'em vs computer).
+- **Save progress** when leaving a game, pick up where you left off.
+
+## Weather
+
+- **Separate Weather app** (not just on Digest).
+
+## Capture (one-tap capture)
+
+- **Type a short note** on the device (on-screen keyboard, slow,
+  fine for short notes).
+- Syncs to **Notion later** — no phone needed at capture time.
+
+## Battery
+
+- Warn at **20%**.
+
+## Why this device exists
+
+- Isaiah wants to **use his phone less**. The more things this
+  replaces, the better: alarm, timer, calendar, notes, to-do,
+  weather, news, reader, music controls, flashcards, habit tracker,
+  calculator, games, photo frame. It cannot replace calls, texts,
+  maps, or camera — which is kind of the point.
+
+## What is NOT in v1
+
+- Clock app (removed — not necessary), separate Schedule screen
+  (merged into Calendar), Capture tile on home was removed and then
+  re-added as its own app above — see the locked Home order.
+- Smart home controller (possible later, software only, no extra
+  hardware — he has no smart home devices now).
+- GPS / LoRa (not on the Lite).

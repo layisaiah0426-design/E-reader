@@ -1,0 +1,18 @@
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/
+*.elf
+*.bin
+*.map
+build/
+dist/
+# Arduino IDE build output
+*.o
+*.a
+# Personal photo for the sleep screen — add locally, do not commit
+# unless you mean to publish it.
+data/sleep-photo.jpg
+# Secrets — WiFi passwords go in config.h locally only, or in the
+# hotspot setup; never commit real passwords.
+src/secrets.h
