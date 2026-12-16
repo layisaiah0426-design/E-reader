@@ -54,7 +54,8 @@ bool settingsTap(int16_t x, int16_t y, Settings &s);
 //   Reader: font size + scroll mode
 //   Timer: flash on done
 //   News: summaries
-//   Flashcards: mode (Shuffle / In Order)
+//   Flashcards: mode (FSRS / Shuffle / In Order), daily goal,
+//     ambient deck (chosen in the Flashcards picker; tap resets)
 //   Calendar: default view
 // Any other app name draws a "no settings" message.
 void perAppSettingsDraw(const String &appName, Settings &s);

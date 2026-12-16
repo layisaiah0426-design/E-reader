@@ -19,7 +19,9 @@ struct Settings {
   uint8_t batteryWarnPercent = 20;
   bool morningFetchEnabled = true;
   bool newsShowSummary = true;   // headlines + 1-line summary
-  uint8_t flashcardMode = 0;     // 0 = Shuffle, 1 = In Order
+  uint8_t flashcardMode = 2;     // 0 = Shuffle, 1 = In Order, 2 = FSRS (default)
+  uint8_t flashcardDailyGoal = 20;  // cards/day goal (ambient counter)
+  String ambientDeck = "";       // ambient desk mode deck; "" = all decks
   uint8_t calendarDefaultView = 0;  // 0 = Day, 1 = Week, 2 = Month
   bool timerFlashOnDone = true;
 };

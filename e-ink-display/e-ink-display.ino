@@ -18,6 +18,12 @@
  *  - Timer: general, presets 5/15/25/45 + custom, flash 1s + "Timer Done"
  *  - Spotify: Now Playing + queue only, via hosted relay (server TODO)
  *  - Games: 9 games, save progress when leaving
+ *  - Flashcards: FSRS-5 scheduling (Again/Hard/Good/Easy) is the
+ *    default mode; Shuffle / In Order rounds still available.
+ *    Ambient desk mode (opt-in, from Flashcards): one due card
+ *    always showing, tap to reveal, rate, next due card appears.
+ *    Inspired by the Rekadeck; still a multi-app device, and the
+ *    no-auto-timeout rule stands (power = Shelby photo).
  */
 
 #include <Arduino.h>
@@ -35,6 +41,7 @@
 #include "../src/store.h"
 #include "../src/calendar.h"
 #include "../src/content.h"
+#include "../src/fsrs.h"
 #include "../src/system_apps.h"
 #include "../src/spotify.h"
 #include "../src/games_a.h"
@@ -75,6 +82,7 @@ enum class Screen {
   GAMES_PICKER,
   GAME,         // one of the 9 games is active (see activeGame)
   FLASHCARDS,
+  AMBIENT,      // ambient desk mode (one due flashcard, opt-in)
   HABITS,
   WEATHER,
   CAPTURE,
@@ -249,6 +257,8 @@ void drawHome() {
     String sub = "";
     if (HOME_TILES[i].screen == Screen::HOMEWORK && hasData) {
       sub = String(hosted.homework.size()) + " due";
+    } else if (HOME_TILES[i].screen == Screen::FLASHCARDS && hasData) {
+      sub = String(fsrsDueCount(hosted.flashcards, todayKey)) + " due";
     } else if (HOME_TILES[i].screen == Screen::NEWS && hasData) {
       sub = String(hosted.news.size()) + " stories";
     } else if (HOME_TILES[i].screen == Screen::READER && readerIsOpen()) {
@@ -446,6 +456,7 @@ void drawScreen(Screen s) {
     case Screen::GAMES_PICKER: drawGamesPicker(); break;
     case Screen::GAME: drawActiveGame(); break;
     case Screen::FLASHCARDS: flashcardsDraw(hosted.flashcards, settings, currentTimeStr, batteryPercent, wifi); break;
+    case Screen::AMBIENT: ambientDraw(hosted.flashcards, settings, currentTimeStr, batteryPercent, wifi); break;
     case Screen::HABITS: habitsDraw(todayKey, currentTimeStr, batteryPercent, wifi); break;
     case Screen::WEATHER: weatherDraw(weather, currentTimeStr, batteryPercent, wifi); break;
     case Screen::CAPTURE: captureDraw(currentTimeStr, batteryPercent, wifi); break;
@@ -458,6 +469,7 @@ void drawScreen(Screen s) {
 
 void goHome() {
   if (currentScreen == Screen::GAME) saveActiveGame();
+  if (currentScreen == Screen::AMBIENT) ambientReset();  // Home circle exits ambient
   if (currentScreen == Screen::READER && readerIsOpen()) readerCloseBook();
   drawScreen(Screen::HOME);
 }
@@ -467,6 +479,7 @@ void sleepToPhoto() {
   // Power button: sleep to the photo + time/date picture frame.
   // NO auto timeout — this is only called from the power button.
   if (currentScreen == Screen::GAME) saveActiveGame();
+  if (currentScreen == Screen::AMBIENT) ambientReset();
   if (readerIsOpen()) readerCloseBook();
   drawScreen(Screen::SLEEP_PHOTO);
   // TODO: deep sleep (esp_deep_sleep_start), wake on power button /
@@ -515,6 +528,10 @@ void morningFetch() {
       weather = parseWeatherJson(raw);
       spotifyUpdateFromHosted(parseSpotifyJson(raw));
     }
+    // Send FSRS ratings/states to the hosted page. Server side is
+    // TODO (like the Spotify relay); no-op while the hosted URL is
+    // still the placeholder. Ratings stay safe on-device either way.
+    fsrsPostSync(todayKey);
     Serial.println("morningFetch: ok");
   } else {
     Serial.println("morningFetch: failed — keeping last data");
@@ -551,6 +568,7 @@ void onTouch(int16_t x, int16_t y) {
     if (x < Ui::W / 3) {
       // Back: leave a game (saving it) or a book, else Home.
       if (currentScreen == Screen::GAME) { saveActiveGame(); drawScreen(Screen::GAMES_PICKER); return; }
+      if (currentScreen == Screen::AMBIENT) { ambientReset(); drawScreen(Screen::FLASHCARDS); return; }
       if (currentScreen == Screen::READER && readerIsOpen()) { readerCloseBook(); readerDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED); return; }
       goHome();
     } else if (x < 2 * Ui::W / 3) {
@@ -645,12 +663,22 @@ void onTouch(int16_t x, int16_t y) {
     case Screen::GAME:
       if (tapActiveGame(x, y)) drawScreen(Screen::GAME);
       break;
-    case Screen::FLASHCARDS:
-      if (flashcardsTap(x, y, hosted.flashcards, settings)) {
-        settings = Store::loadSettings();  // mode may have changed
+    case Screen::FLASHCARDS: {
+      int action = flashcardsTap(x, y, hosted.flashcards, settings);
+      if (action == 2) {
+        drawScreen(Screen::AMBIENT);  // enter ambient desk mode
+      } else if (action == 1) {
+        settings = Store::loadSettings();  // mode/deck may have changed
         drawScreen(Screen::FLASHCARDS);
       }
       break;
+    }
+    case Screen::AMBIENT: {
+      int action = ambientTap(x, y, hosted.flashcards, settings);
+      if (action == 2) goHome();  // Exit button (Home circle does this too)
+      else if (action == 1) drawScreen(Screen::AMBIENT);
+      break;
+    }
     case Screen::HABITS:
       if (habitsTap(x, y, todayKey)) drawScreen(Screen::HABITS);
       break;

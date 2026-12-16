@@ -141,9 +141,51 @@ without asking him first.
 
 - Decks **from Notion, per class** (e.g. PHIL 110 vocab, PH 101
   radioactivity, REL 351 atheism & humanism).
-- **Shuffle and In Order options.**
-- Tap to flip, Got it drops a card, Still learning recycles it,
-  with memory tricks.
+- **FSRS spaced repetition is the default mode** (added Dec 15,
+  2026, inspired by the Rekadeck — see Ambient desk mode below).
+  FSRS-5, published default parameters, 90% desired retention,
+  implemented in `src/fsrs.*`. Due cards only, most overdue first;
+  tap to reveal, then rate **Again / Hard / Good / Easy** — each
+  button shows the interval that rating would give. Again =
+  relearn today (stays in today's queue), Hard/Good/Easy schedule
+  days out from the card's stability/difficulty and how long it
+  has actually been since the last review. Per-card state
+  (stability, difficulty, due date, last review, reps, lapses)
+  persists on the SD card (`/fsrs.json`, NVS fallback); ratings
+  are logged and POSTed to the hosted page on the morning fetch
+  (server side TODO, like the Spotify relay).
+- **Shuffle and In Order options** still available (mode cycle in
+  the app and in Settings): tap to flip, Got it drops a card,
+  Still learning recycles it, with memory tricks.
+- Due counts on the Home tile, the deck picker (per deck), and
+  the card view; **daily goal** (default 20 cards/day, changeable
+  in Settings) with a reviewed-today counter.
+
+## Ambient desk mode
+
+- Added Dec 15, 2026 after Isaiah watched "My Phone Ruined
+  Studying, So I Built This" (Kaleab Afework's Rekadeck, a
+  single-purpose desk e-ink flashcard device) and said yes to
+  borrowing the idea. Ours stays a **multi-app device** — ambient
+  is one opt-in screen, not the whole device.
+- **One due flashcard question showing persistently** (e-ink
+  holds it with no power), tap to reveal the answer, rate
+  Again / Hard / Good / Easy, next due card appears automatically.
+  Zero-startup: no deck selection each time — next due card
+  across all decks, or one chosen deck (set in the Flashcards
+  picker; Settings can reset it to all decks).
+- Small counter on screen: due count + reviewed today vs the
+  daily goal (default 20 — the Rekadeck's "20 otherwise-missed
+  cards a day" idea).
+- Entered from the **Ambient button in Flashcards**. Exit via the
+  on-screen Exit button, the Home circle, or bottom-nav Back/Home.
+- **No auto timeout** (locked rule still stands): ambient is
+  opt-in, the card stays until tapped, and the power button
+  still sleeps to the Shelby photo + time/date.
+- Partial refresh per card transition, full refresh every 4
+  redraws to clear ghosting (existing discipline).
+- When nothing is due: "All caught up" + goal counter, with a
+  Study ahead option (earliest-due card first).
 
 ## Habits
 
@@ -190,6 +232,10 @@ without asking him first.
   Spotify remote. Commands go back via POST to
   `HOSTED_BASE_URL/spotify-cmd`; the server side of that relay is
   still TODO.
+- Flashcard ratings go back via POST to
+  `HOSTED_BASE_URL/flashcard-ratings` (card states + review log,
+  `src/fsrs.*`); the server side of that sync is still TODO, same
+  as the Spotify relay. Ratings are safe on-device meanwhile.
 - EPUB: only STORED (uncompressed) entries open in this build;
   DEFLATED entries show a "convert to TXT" message. TXT always works.
 

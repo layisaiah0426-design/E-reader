@@ -157,6 +157,10 @@ Field notes:
   sends play/pause/skip/volume commands back via POST to
   `HOSTED_BASE_URL/spotify-cmd` — the **server side of that relay is
   TODO and not in this repo** (see Status below).
+- Flashcard ratings go back the same way: on the morning fetch the
+  device POSTs its FSRS card states + review log to
+  `HOSTED_BASE_URL/flashcard-ratings` — **server side TODO** (see
+  Status). Scheduling itself is fully on-device (`src/fsrs.*`).
 
 ## Project layout
 
@@ -179,7 +183,11 @@ e-ink-firmware/
     store.h / .cpp           persistence (NVS + SD): settings, habits,
                              captures, game saves
     calendar.h / .cpp        Google Calendar style Day/Week/Month
-    content.h / .cpp         Digest, News, Homework, Flashcards, Habits
+    content.h / .cpp         Digest, News, Homework, Flashcards
+                             (FSRS mode + ambient desk mode), Habits
+    fsrs.h / fsrs.cpp        FSRS-5 spaced repetition: Again/Hard/
+                             Good/Easy scheduling, per-card state,
+                             review log, daily goal, sync payload
     system_apps.h / .cpp     Weather, Capture, Settings, Control Center
     spotify.h / .cpp         Spotify remote (Now Playing + queue)
     games_a.h / .cpp         Chess, Sudoku, Solitaire, Minesweeper
@@ -197,9 +205,9 @@ e-ink-firmware/
 ## Status — what is implemented vs TODO
 
 **Compiles: YES.** `pio run` (PlatformIO Core 6.2.0, framework-arduinoespressif32
-~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — verified 2026-12-09
-01:11 UTC. `firmware.bin` 1,319,968 bytes; RAM 16.5% (54,028 / 327,680),
-Flash 38.7% (1,293,808 / 3,342,336). 12 compiler warnings, all reviewed
+~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — last verified
+2026-12-15 (FSRS + ambient desk mode added). `firmware.bin` 1,340,832
+bytes; RAM 16.5% (54,204 / 327,680), Flash 39.3% (1,313,444 / 3,342,336). 12 compiler warnings, all reviewed
 and benign: 4× "possibly dangling reference" false positives on ArduinoJson
 `doc["x"] | ""` (values are copied into Strings while the document is
 alive), 4× int→int16_t narrowing on small screen coordinates, 2×
@@ -229,8 +237,17 @@ Implemented:
   event for details + before-class recap
 - Morning Digest (Classes → Homework → News), News (headlines +
   1-line summary, ★ PHONE marking that persists), Homework (by due
-  date, replaces the Homework Tracker), Flashcards (Notion decks,
-  Shuffle / In Order, Got it / Still learning), Habits (Scripture /
+  date, replaces the Homework Tracker), Flashcards (Notion decks;
+  **FSRS-5 spaced repetition is the default mode** — due cards
+  only, Again/Hard/Good/Easy ratings with interval previews,
+  per-card stability/difficulty/due-date state persisted to SD
+  `/fsrs.json` with NVS fallback, due counts on the Home tile and
+  deck picker, daily goal counter; Shuffle / In Order rounds with
+  Got it / Still learning still available), **ambient desk mode**
+  (opt-in Rekadeck-style screen from Flashcards: one due card
+  always showing, tap to reveal, rate, next due card appears;
+  exit via Exit button / Home circle / nav; no auto timeout),
+  Habits (Scripture /
   Workout / Run / Read, week grid + streaks)
 - Weather app (separate, current + 5-day forecast)
 - Capture: on-screen QWERTY keyboard, notes queue for Notion sync
@@ -263,6 +280,15 @@ TODO (not implemented — see `docs/DESIGN.md`):
   that accepts the device's POST and drives Spotify. Without it,
   commands are sent but nothing acts on them (the screen still shows
   Now Playing + queue from the hosted JSON).
+- **Flashcard-ratings sync server**: an endpoint at
+  `HOSTED_BASE_URL/flashcard-ratings` that accepts the FSRS states +
+  review log POSTed on the morning fetch. Without it, ratings live
+  only on-device (SD `/fsrs.json` / NVS) — scheduling is unaffected.
+  FSRS notes: default FSRS-5 parameters, 90% desired retention, no
+  per-user parameter optimisation yet; scheduling is day-granularity
+  (Again = relearn today, not Anki-style minute steps); a card is
+  identified by deck + front text, so editing a front in Notion
+  starts that card over.
 - **EPUB deflate**: only STORED (uncompressed) EPUB entries open;
   DEFLATED entries show "This EPUB uses compression this build cannot
   open — convert to TXT". Most real EPUBs are deflated — add a

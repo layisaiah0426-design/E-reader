@@ -45,13 +45,40 @@ bool newsTap(int16_t x, int16_t y, std::vector<NewsItem> &news);
 void homeworkDraw(const std::vector<HomeworkItem> &items, const String &todayKey, const String &timeStr, uint8_t batteryPct, bool wifiConnected);
 
 // --- Flashcards -----------------------------------------------------------
-// Decks from Notion (hosted.flashcards). Deck picker, then card view:
-// tap to flip front/back, memory trick on the back, Got it drops the
-// card from this round, Still learning recycles it to the end.
-// Mode toggle Shuffle / In Order follows Settings.flashcardMode and
-// is changeable in the app (persisted via Store::saveSettings).
+// Decks from Notion (hosted.flashcards). Deck picker (with per-deck
+// due counts), then card view: tap to flip front/back, memory trick
+// on the back. Modes follow Settings.flashcardMode, changeable in
+// the app (persisted via Store::saveSettings):
+//   FSRS (default): due cards only, most overdue first; rate
+//     Again / Hard / Good / Easy (buttons show the interval each
+//     rating would give); Again stays in today's queue, the rest
+//     are scheduled by FSRS-5 (see src/fsrs.h).
+//   Shuffle / In Order: the original round — Got it drops the card,
+//     Still learning recycles it to the end.
+// flashcardsTap returns: 0 = not handled, 1 = redraw Flashcards,
+// 2 = enter ambient desk mode (caller switches screens).
 void flashcardsDraw(const std::vector<Flashcard> &cards, const Settings &settings, const String &timeStr, uint8_t batteryPct, bool wifiConnected);
-bool flashcardsTap(int16_t x, int16_t y, const std::vector<Flashcard> &cards, Settings &settings);
+int flashcardsTap(int16_t x, int16_t y, const std::vector<Flashcard> &cards, Settings &settings);
+
+// --- Ambient desk mode ------------------------------------------------------
+// Opt-in Rekadeck-style screen: ONE due flashcard question showing
+// persistently (e-ink holds it with no power), tap to reveal the
+// answer, rate Again / Hard / Good / Easy, next due card appears.
+// Zero-startup: no deck selection — next due card across decks, or
+// Settings.ambientDeck if one is chosen in the Flashcards picker.
+// Shows reviewed-today vs the daily goal. Entered from Flashcards;
+// the on-screen Exit button, the Home circle, and the bottom nav
+// Home all leave it. NO auto timeout (locked rule): it stays on
+// the card until tapped, and the power button still sleeps to the
+// Shelby photo. Partial refresh per card, full refresh every
+// FULL_REFRESH_EVERY_N_TURNS redraws (shared content counter).
+// ambientTap returns: 0 = not handled, 1 = redraw ambient,
+// 2 = exit to Home.
+void ambientDraw(const std::vector<Flashcard> &cards, const Settings &settings, const String &timeStr, uint8_t batteryPct, bool wifiConnected);
+int ambientTap(int16_t x, int16_t y, const std::vector<Flashcard> &cards, const Settings &settings);
+// Call when leaving ambient mode so the next entry starts fresh
+// (new next-due card, answer hidden).
+void ambientReset();
 
 // --- Habits ---------------------------------------------------------------
 // Scripture, Workout, Run, Read. Today checklist (tap to toggle,

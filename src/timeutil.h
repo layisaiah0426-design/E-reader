@@ -35,5 +35,8 @@ String timeLeftString(int minutes);
 String addDays(const String &dateKeyStr, int n);
 // Compare two YYYY-MM-DD keys: -1 / 0 / 1.
 int compareDateKeys(const String &a, const String &b);
+// Whole days from a to b (b - a); negative if b is before a,
+// 0 if either key is unparsable. Used by FSRS elapsed-time math.
+int daysBetweenKeys(const String &a, const String &b);
 
 }  // namespace eink

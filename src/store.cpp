@@ -66,6 +66,8 @@ bool saveSettings(const Settings &s) {
   doc["morningFetchEnabled"] = s.morningFetchEnabled;
   doc["newsShowSummary"] = s.newsShowSummary;
   doc["flashcardMode"] = s.flashcardMode;
+  doc["flashcardDailyGoal"] = s.flashcardDailyGoal;
+  doc["ambientDeck"] = s.ambientDeck;
   doc["calendarDefaultView"] = s.calendarDefaultView;
   doc["timerFlashOnDone"] = s.timerFlashOnDone;
   String out;
@@ -86,7 +88,9 @@ Settings loadSettings() {
   s.batteryWarnPercent = doc["batteryWarnPercent"] | 20;
   s.morningFetchEnabled = doc["morningFetchEnabled"] | true;
   s.newsShowSummary = doc["newsShowSummary"] | true;
-  s.flashcardMode = doc["flashcardMode"] | 0;
+  s.flashcardMode = doc["flashcardMode"] | 2;  // FSRS is the default mode
+  s.flashcardDailyGoal = doc["flashcardDailyGoal"] | 20;
+  s.ambientDeck = doc["ambientDeck"] | "";
   s.calendarDefaultView = doc["calendarDefaultView"] | 0;
   s.timerFlashOnDone = doc["timerFlashOnDone"] | true;
   return s;

@@ -60,7 +60,10 @@ String calendarViewLabel(uint8_t v) {
   return "Day";
 }
 
-String flashcardModeLabel(uint8_t m) { return m == 1 ? "In Order" : "Shuffle"; }
+String flashcardModeLabel(uint8_t m) {
+  if (m == 2) return "FSRS";
+  return m == 1 ? "In Order" : "Shuffle";
+}
 
 // ---------------------------------------------------------------- settings rows
 // One row id per setting; shared by the full Settings app, the
@@ -75,6 +78,8 @@ enum SettingRow : uint8_t {
   ROW_MORNING_FETCH,
   ROW_NEWS_SUMMARY,
   ROW_FLASHCARD_MODE,
+  ROW_FLASHCARD_GOAL,
+  ROW_AMBIENT_DECK,
   ROW_CALENDAR_VIEW,
   ROW_TIMER_FLASH,
   ROW_COUNT
@@ -90,6 +95,8 @@ String settingRowLabel(uint8_t row) {
     case ROW_MORNING_FETCH: return "Morning fetch";
     case ROW_NEWS_SUMMARY: return "News summaries";
     case ROW_FLASHCARD_MODE: return "Flashcard mode";
+    case ROW_FLASHCARD_GOAL: return "Flashcard goal / day";
+    case ROW_AMBIENT_DECK: return "Ambient deck";
     case ROW_CALENDAR_VIEW: return "Calendar view";
     case ROW_TIMER_FLASH: return "Flash when timer done";
     default: return "";
@@ -106,6 +113,9 @@ String settingRowValue(uint8_t row, const Settings &s) {
     case ROW_MORNING_FETCH: return onOff(s.morningFetchEnabled);
     case ROW_NEWS_SUMMARY: return onOff(s.newsShowSummary);
     case ROW_FLASHCARD_MODE: return flashcardModeLabel(s.flashcardMode);
+    case ROW_FLASHCARD_GOAL: return String(s.flashcardDailyGoal);
+    case ROW_AMBIENT_DECK:
+      return s.ambientDeck.length() == 0 ? "All decks" : s.ambientDeck;
     case ROW_CALENDAR_VIEW: return calendarViewLabel(s.calendarDefaultView);
     case ROW_TIMER_FLASH: return onOff(s.timerFlashOnDone);
     default: return "";
@@ -140,7 +150,20 @@ bool applySettingRow(uint8_t row, Settings &s) {
       s.newsShowSummary = !s.newsShowSummary;
       return true;
     case ROW_FLASHCARD_MODE:
-      s.flashcardMode = (s.flashcardMode == 1) ? 0 : 1;
+      // Cycle FSRS (default) -> Shuffle -> In Order -> FSRS.
+      s.flashcardMode = (s.flashcardMode == 2) ? 0 : (uint8_t)(s.flashcardMode + 1);
+      return true;
+    case ROW_FLASHCARD_GOAL:
+      // Cycle 10 -> 20 -> 30 -> 50 -> 10 cards/day.
+      s.flashcardDailyGoal = (s.flashcardDailyGoal <= 10)   ? 20
+                             : (s.flashcardDailyGoal <= 20) ? 30
+                             : (s.flashcardDailyGoal <= 30) ? 50
+                                                            : 10;
+      return true;
+    case ROW_AMBIENT_DECK:
+      // Deck choice lives in the Flashcards picker (it knows the
+      // deck names); tapping here resets ambient to all decks.
+      s.ambientDeck = "";
       return true;
     case ROW_CALENDAR_VIEW:
       s.calendarDefaultView = (uint8_t)((s.calendarDefaultView + 1) % 3);
@@ -181,6 +204,8 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
     add(ROW_NEWS_SUMMARY);
   } else if (appName.equalsIgnoreCase("Flashcards")) {
     add(ROW_FLASHCARD_MODE);
+    add(ROW_FLASHCARD_GOAL);
+    add(ROW_AMBIENT_DECK);
   } else if (appName.equalsIgnoreCase("Calendar")) {
     add(ROW_CALENDAR_VIEW);
   }

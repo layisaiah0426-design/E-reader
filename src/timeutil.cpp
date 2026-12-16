@@ -88,4 +88,25 @@ int compareDateKeys(const String &a, const String &b) {
   return a < b ? -1 : 1;
 }
 
+namespace {
+// Days since civil 1970-01-01 (Howard Hinnant's algorithm).
+long daysFromCivil(int y, int m, int d) {
+  y -= m <= 2 ? 1 : 0;
+  long era = (y >= 0 ? y : y - 399) / 400;
+  long yoe = y - era * 400;
+  long mp = (m + 9) % 12;
+  long doy = (153 * mp + 2) / 5 + d - 1;
+  long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+}  // namespace
+
+int daysBetweenKeys(const String &a, const String &b) {
+  DateParts pa, pb;
+  if (!parseIso(a, pa) || !parseIso(b, pb)) return 0;
+  long diff = daysFromCivil(pb.year, pb.month, pb.day) -
+              daysFromCivil(pa.year, pa.month, pa.day);
+  return (int)diff;
+}
+
 }  // namespace eink
