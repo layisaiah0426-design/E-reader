@@ -109,20 +109,34 @@ without asking him first.
 - **Upload your own books** (added Dec 19, 2026): Reader book list
   -> **Upload books** (also a Settings / Reader per-app settings
   row). The device serves a plain local web page itself — on known
-  WiFi if a saved network is in range (screen shows
-  `http://<device-IP>/`), otherwise its own open **EINK-UPLOAD**
-  AP with captive DNS (`http://192.168.4.1/`). The form takes one
-  of your own **.epub/.txt** files at a time (other types rejected,
-  filename sanitised, no path traversal, 64 MB cap), streams it in
-  chunks to the card, and renames it into `/books/` (existing names
-  kept as `name-1`, `name-2`, ...). Success/failure page shows
-  filename + size; the page lists books on the card with Delete.
-  No SD card = clear on-screen message, no server. Exit button /
-  Home circle / nav Back stops the server (and AP) and returns to
-  the Reader, which re-scans `/books/` — no reboot. The page only
-  runs while the Upload screen is open; anyone on the same WiFi
-  could reach it meanwhile, so exit when done. Direct TF-card copy
-  into `/books/` also works.
+  WiFi if a saved network is in range, otherwise its own open
+  **EINK-UPLOAD** AP with captive DNS. The Upload screen shows a
+  **QR code encoding the exact upload URL** (`http://<device-IP>/`
+  or `http://192.168.4.1/`) — scan it with the phone camera to
+  open the page; in AP mode join EINK-UPLOAD WiFi first, then
+  scan. URL + instructions also shown as text; QR failure falls
+  back to text-only. The page takes your own **.epub/.txt/.pdf**
+  files by **drag-and-drop** (tap = picker on a phone; several
+  files upload sequentially with progress per file; plain form
+  fallback without JavaScript). Other types rejected, filename
+  sanitised, no path traversal, 64 MB cap, streamed in chunks to
+  the card and renamed into `/books/` (existing names kept as
+  `name-1`, `name-2`, ...). The page lists books on the card with
+  Delete. No SD card = clear on-screen message, no server. Exit
+  button / Home circle / nav Back stops the server (and AP) and
+  returns to the Reader, which re-scans `/books/` — no reboot.
+  The page only runs while the Upload screen is open; anyone on
+  the same WiFi could reach it meanwhile, so exit when done.
+  Direct TF-card copy into `/books/` also works.
+- **PDF books**: best-effort on-device text extraction
+  (`src/pdf_text.*`) — FlateDecode content streams inflated via
+  `src/inflate.*`, Tj/TJ/'/" text pulled out, paginated exactly
+  like TXT/EPUB (tap/swipe/scroll/font/%/time-left). Extracted
+  text cached in `/books/.cache/<name>.txt` (validated against
+  PDF size) for fast re-open. Honest limits: scanned/image PDFs
+  extract no text and show a clear message, custom-encoded fonts
+  may garble, encrypted PDFs are detected (`/Encrypt`) and
+  refused — no decryption / DRM stripping.
 - Hosted books still work too: send the book file to the assistant,
   it is hosted, the device downloads it over WiFi to the SD card on
   the next Refresh.
@@ -254,8 +268,9 @@ without asking him first.
   `HOSTED_BASE_URL/flashcard-ratings` (card states + review log,
   `src/fsrs.*`); the server side of that sync is still TODO, same
   as the Spotify relay. Ratings are safe on-device meanwhile.
-- EPUB: only STORED (uncompressed) entries open in this build;
-  DEFLATED entries show a "convert to TXT" message. TXT always works.
+- EPUB: STORED and DEFLATED entries open (streaming inflater in
+  `src/inflate.*`); other ZIP methods show a "convert to TXT"
+  message. TXT always works.
 
 ## What is NOT in v1
 

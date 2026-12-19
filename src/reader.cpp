@@ -1,10 +1,11 @@
-// reader.cpp — Reader: EPUB/TXT books from the TF card, book download
+// reader.cpp — Reader: EPUB/TXT/PDF books from the TF card, book download
 // over WiFi to SD, page + scroll modes.
 //
-// EPUB LIMIT (see reader.h): STORED ZIP entries only. Any content file
-// that is DEFLATED makes readerOpenBook() return false with the
+// EPUB entries: STORED (method 0) and DEFLATED (method 8, via the
+// streaming inflater in inflate.cpp) both open. Any other ZIP
+// compression method makes readerOpenBook() return false with the
 // on-screen message "This EPUB uses compression this build cannot open
-// — convert to TXT". No inflate implementation is bundled here.
+// — convert to TXT".
 //
 // All drawing goes through Ui:: — no display.* / GxEPD2 calls.
 
@@ -16,6 +17,8 @@
 #include <WiFi.h>
 
 #include "config.h"
+#include "inflate.h"
+#include "pdf_text.h"
 #include "store.h"
 #include "ui.h"
 
@@ -30,9 +33,12 @@ const int16_t kRowH = 56;
 const int kMaxListRows = 12;
 const int16_t kSwipeMinPx = 30;
 const uint32_t kChunkSize = 4096;  // download + file-read chunk size
+const uint32_t kMaxEntryBytes = 16u * 1024 * 1024;  // per-EPUB-entry cap
 
 const char *kEpubBlockedMsg =
     "This EPUB uses compression this build cannot open — convert to TXT";
+const uint32_t kMaxPdfTextBytes = 4u * 1024 * 1024;  // extracted-text cap
+const char *kPdfCacheDir = "/books/.cache";
 
 // ------------------------------------------------------------------ state
 bool s_open = false;
@@ -41,6 +47,7 @@ Settings s_settings;
 uint8_t s_fontSize = 2;
 bool s_scrollMode = false;
 bool s_isEpub = false;
+bool s_isPdf = false;
 
 String s_text;                    // full plain text of the open book
 std::vector<String> s_lines;      // s_text wrapped for s_fontSize
@@ -397,31 +404,70 @@ const ZipEntry *findEntry(const std::vector<ZipEntry> &entries, const String &na
   return nullptr;
 }
 
-// Read a STORED entry's raw bytes into `out`. Returns false if the
-// entry is not STORED or cannot be read.
-bool readStoredEntry(File &f, const ZipEntry &e, String &out) {
-  if (e.method != 0) return false;
+enum EntryResult { ENTRY_OK, ENTRY_UNSUPPORTED, ENTRY_ERROR };
+
+struct InflateFileSource {
+  File *file;
+  uint32_t remaining;  // compressed bytes left in this entry
+};
+
+bool inflateReadFromFile(void *ctx, uint8_t *buf, size_t len, size_t &got) {
+  InflateFileSource *src = (InflateFileSource *)ctx;
+  got = 0;
+  if (src->remaining == 0) return true;  // end of entry
+  size_t want = len < src->remaining ? len : src->remaining;
+  int n = src->file->read(buf, want);
+  if (n < 0) return false;
+  got = (size_t)n;
+  src->remaining -= (uint32_t)n;
+  return true;
+}
+
+bool inflateAppendToString(void *ctx, const uint8_t *buf, size_t len) {
+  return ((String *)ctx)->concat(buf, (unsigned int)len);
+}
+
+// Read one ZIP entry's decompressed bytes into `out`. STORED entries
+// are copied in chunks; DEFLATED entries stream through inflateRaw()
+// (bounded ~40 KB of buffers + window, output appended in 4 KB
+// chunks). Other methods -> ENTRY_UNSUPPORTED.
+EntryResult readEntry(File &f, const ZipEntry &e, String &out) {
+  if (e.method != 0 && e.method != 8) return ENTRY_UNSUPPORTED;
+  if (e.uncompSize > kMaxEntryBytes) return ENTRY_ERROR;
   f.seek(e.localOffset);
   uint8_t sig[4];
-  if (f.read(sig, 4) != 4) return false;
-  if (!(sig[0] == 'P' && sig[1] == 'K' && sig[2] == 0x03 && sig[3] == 0x04)) return false;
+  if (f.read(sig, 4) != 4) return ENTRY_ERROR;
+  if (!(sig[0] == 'P' && sig[1] == 'K' && sig[2] == 0x03 && sig[3] == 0x04))
+    return ENTRY_ERROR;
   f.seek(f.position() + 22);
   uint16_t nameLen = readU16(f);
   uint16_t extraLen = readU16(f);
   uint32_t dataOff = e.localOffset + 30 + nameLen + extraLen;
   f.seek(dataOff);
   out = "";
-  out.reserve(e.uncompSize > 0 ? e.uncompSize : e.compSize);
-  uint8_t buf[kChunkSize];
-  uint32_t remaining = e.compSize;
-  while (remaining > 0) {
-    uint32_t want = remaining > kChunkSize ? kChunkSize : remaining;
-    int n = f.read(buf, want);
-    if (n <= 0) return false;
-    for (int i = 0; i < n; i++) out += (char)buf[i];
-    remaining -= n;
+  if (e.uncompSize > 0) out.reserve(e.uncompSize);
+
+  if (e.method == 0) {
+    uint8_t buf[kChunkSize];
+    uint32_t remaining = e.compSize;
+    while (remaining > 0) {
+      uint32_t want = remaining > kChunkSize ? kChunkSize : remaining;
+      int n = f.read(buf, want);
+      if (n <= 0) return ENTRY_ERROR;
+      if (!out.concat(buf, (unsigned int)n)) return ENTRY_ERROR;
+      remaining -= n;
+    }
+    return ENTRY_OK;
   }
-  return true;
+
+  InflateFileSource src{&f, e.compSize};
+  InflateSource source{inflateReadFromFile, &src};
+  InflateSink sink{inflateAppendToString, &out};
+  if (!inflateRaw(source, sink, e.uncompSize, kMaxEntryBytes)) {
+    Serial.println("[reader] EPUB entry failed to inflate");
+    return ENTRY_ERROR;
+  }
+  return ENTRY_OK;
 }
 
 // Attribute value: attr="..." — returns "" if absent.
@@ -547,10 +593,56 @@ String chapterTitleFromXhtml(const String &xhtml) {
   return "";
 }
 
-enum EpubResult { EPUB_OK, EPUB_BLOCKED_DEFLATE, EPUB_ERROR };
 
-// Load an EPUB into plain text + chapter titles. STORED entries only;
-// any needed DEFLATED entry -> EPUB_BLOCKED_DEFLATE.
+// Resolve a manifest href against the OPF directory: drop any
+// #fragment, percent-decode (%20 etc.), and fold "." / ".." segments
+// so the result matches a ZIP entry name.
+String resolveEntryPath(const String &opfDir, const String &href) {
+  String h = href;
+  int hash = h.indexOf('#');
+  if (hash >= 0) h = h.substring(0, hash);
+  String decoded;
+  for (int i = 0; i < (int)h.length(); i++) {
+    if (h[i] == '%' && i + 2 < (int)h.length() && isxdigit(h[i + 1]) &&
+        isxdigit(h[i + 2])) {
+      char hex[3] = {h[i + 1], h[i + 2], '\0'};
+      decoded += (char)strtol(hex, nullptr, 16);
+      i += 2;
+    } else {
+      decoded += h[i];
+    }
+  }
+  String joined = decoded.startsWith("/")
+                      ? decoded.substring(1)
+                      : (opfDir.length() > 0 ? opfDir + "/" + decoded : decoded);
+  String parts[32];
+  int nParts = 0;
+  int start = 0;
+  while (start <= (int)joined.length()) {
+    int slash = joined.indexOf('/', start);
+    String seg = slash < 0 ? joined.substring(start)
+                           : joined.substring(start, slash);
+    if (seg == "..") {
+      if (nParts > 0) nParts--;
+    } else if (seg.length() > 0 && seg != "." && nParts < 32) {
+      parts[nParts++] = seg;
+    }
+    if (slash < 0) break;
+    start = slash + 1;
+  }
+  String out;
+  for (int i = 0; i < nParts; i++) {
+    if (i > 0) out += "/";
+    out += parts[i];
+  }
+  return out;
+}
+
+enum EpubResult { EPUB_OK, EPUB_UNSUPPORTED, EPUB_ERROR };
+
+// Load an EPUB into plain text + chapter titles. STORED and DEFLATED
+// entries open; an entry in any other compression method ->
+// EPUB_UNSUPPORTED.
 EpubResult loadEpub(const String &path, String &fullText) {
   fullText = "";
   g_chapterTitles.clear();
@@ -570,9 +662,10 @@ EpubResult loadEpub(const String &path, String &fullText) {
     return EPUB_ERROR;
   }
   String containerXml;
-  if (!readStoredEntry(f, *container, containerXml)) {
+  EntryResult cr = readEntry(f, *container, containerXml);
+  if (cr != ENTRY_OK) {
     f.close();
-    return EPUB_BLOCKED_DEFLATE;  // container itself is deflated
+    return cr == ENTRY_UNSUPPORTED ? EPUB_UNSUPPORTED : EPUB_ERROR;
   }
   String opfPath;
   int ri = containerXml.indexOf("<rootfile");
@@ -590,9 +683,10 @@ EpubResult loadEpub(const String &path, String &fullText) {
     return EPUB_ERROR;
   }
   String opfXml;
-  if (!readStoredEntry(f, *opf, opfXml)) {
+  EntryResult orr = readEntry(f, *opf, opfXml);
+  if (orr != ENTRY_OK) {
     f.close();
-    return EPUB_BLOCKED_DEFLATE;  // OPF is deflated
+    return orr == ENTRY_UNSUPPORTED ? EPUB_UNSUPPORTED : EPUB_ERROR;
   }
 
   // OPF directory, for resolving manifest hrefs.
@@ -618,7 +712,7 @@ EpubResult loadEpub(const String &path, String &fullText) {
     mi.href = xmlAttr(tag, "href");
     String mt = xmlAttr(tag, "media-type");
     if (mi.id.length() > 0 && mi.href.length() > 0 &&
-        mt == "application/xhtml+xml") {
+        (mt == "application/xhtml+xml" || mt == "text/html")) {
       manifest.push_back(mi);
     }
     pos = gt + 1;
@@ -650,14 +744,14 @@ EpubResult loadEpub(const String &path, String &fullText) {
       }
     }
     if (href.length() == 0) continue;
-    String entryPath = opfDir.length() > 0 ? opfDir + "/" + href : href;
-    while (entryPath.startsWith("/")) entryPath = entryPath.substring(1);
+    String entryPath = resolveEntryPath(opfDir, href);
     const ZipEntry *xhtml = findEntry(entries, entryPath);
     if (!xhtml) continue;  // missing chapter file: skip it
     String raw;
-    if (!readStoredEntry(f, *xhtml, raw)) {
+    EntryResult xr = readEntry(f, *xhtml, raw);
+    if (xr != ENTRY_OK) {
       f.close();
-      return EPUB_BLOCKED_DEFLATE;  // chapter content is deflated
+      return xr == ENTRY_UNSUPPORTED ? EPUB_UNSUPPORTED : EPUB_ERROR;
     }
     String title = chapterTitleFromXhtml(raw);
     if (title.length() == 0) title = baseName(entryPath);
@@ -674,8 +768,8 @@ EpubResult loadEpub(const String &path, String &fullText) {
   return EPUB_OK;
 }
 
-// Best-effort EPUB <dc:title> for the book list (STORED OPF only;
-// "" if anything is deflated or unparseable — caller uses filename).
+// Best-effort EPUB <dc:title> for the book list ("" if anything is
+// unparseable — caller uses filename).
 String epubTitleFromFile(const String &path) {
   File f = SD.open(path, FILE_READ);
   if (!f) return "";
@@ -690,7 +784,7 @@ String epubTitleFromFile(const String &path) {
     return "";
   }
   String containerXml;
-  if (!readStoredEntry(f, *container, containerXml)) {
+  if (readEntry(f, *container, containerXml) != ENTRY_OK) {
     f.close();
     return "";
   }
@@ -710,7 +804,7 @@ String epubTitleFromFile(const String &path) {
     return "";
   }
   String opfXml;
-  if (!readStoredEntry(f, *opf, opfXml)) {
+  if (readEntry(f, *opf, opfXml) != ENTRY_OK) {
     f.close();
     return "";
   }
@@ -736,6 +830,103 @@ bool loadTxt(const String &path, String &out) {
   out.replace("\r\n", "\n");
   out.replace("\r", "\n");
   return out.length() > 0;
+}
+
+// ------------------------------------------------------------------ PDF load
+// Extracted text is cached in /books/.cache/<stem>.txt with a
+// "#eink-pdf-cache v1 size=<pdf bytes>" header line, validated
+// against the PDF's size, so re-opening a PDF is as fast as TXT
+// and a replaced PDF (same name, different size) re-extracts.
+String pdfCachePath(const String &filename) {
+  return String(kPdfCacheDir) + "/" + stripExtension(filename) + ".txt";
+}
+
+struct PdfFileCtx {
+  File *file;
+};
+bool pdfFileReadAt(void *ctx, uint32_t offset, uint8_t *buf, size_t len,
+                   size_t &got) {
+  File *f = ((PdfFileCtx *)ctx)->file;
+  if (!f->seek(offset)) {
+    got = 0;
+    return offset >= f->size();  // seeking past EOF is just EOF
+  }
+  int n = f->read(buf, len);
+  got = n > 0 ? (size_t)n : 0;
+  return true;
+}
+
+struct PdfSinkCtx {
+  String *text;
+  File *cache;  // may be nullptr / closed
+};
+bool pdfSinkWrite(void *ctx, const char *data, size_t len) {
+  PdfSinkCtx *c = (PdfSinkCtx *)ctx;
+  c->text->concat(data, (unsigned int)len);
+  if (c->cache && *c->cache) c->cache->write((const uint8_t *)data, len);
+  return true;
+}
+
+PdfResult loadPdf(const String &path, const String &filename, String &out) {
+  out = "";
+  File pdf = SD.open(path, FILE_READ);
+  if (!pdf) return PdfResult::ERROR;
+  uint32_t pdfSize = (uint32_t)pdf.size();
+  String cachePath = pdfCachePath(filename);
+
+  // Cache hit? Header must match this PDF's size.
+  if (SD.exists(cachePath)) {
+    File cache = SD.open(cachePath, FILE_READ);
+    if (cache) {
+      String header = cache.readStringUntil('\n');
+      String want = "#eink-pdf-cache v1 size=" + String(pdfSize);
+      if (header == want) {
+        uint8_t buf[kChunkSize];
+        while (cache.available()) {
+          int n = cache.read(buf, kChunkSize);
+          if (n <= 0) break;
+          out.concat((const char *)buf, (unsigned int)n);
+        }
+        cache.close();
+        pdf.close();
+        if (out.length() > 0) {
+          Serial.println("[reader] PDF text from cache");
+          return PdfResult::OK;
+        }
+        out = "";
+      } else {
+        cache.close();
+      }
+    }
+  }
+
+  // Extract (streaming from SD; see pdf_text.h for limits), writing
+  // the cache sidecar as we go. Removed again if extraction fails.
+  SD.mkdir(BOOKS_DIR);
+  SD.mkdir(kPdfCacheDir);
+  File cache = SD.open(cachePath, FILE_WRITE);
+  if (cache) {
+    cache.print("#eink-pdf-cache v1 size=");
+    cache.print(pdfSize);
+    cache.print("\n");
+  }
+  PdfFileCtx fileCtx{&pdf};
+  PdfReader reader{pdfFileReadAt, &fileCtx, pdfSize};
+  PdfSinkCtx sinkCtx{&out, &cache};
+  PdfTextSink sink{pdfSinkWrite, &sinkCtx};
+  uint32_t textBytes = 0;
+  PdfResult result = pdfExtractText(reader, sink, kMaxPdfTextBytes, &textBytes);
+  if (cache) cache.close();
+  pdf.close();
+  if (result != PdfResult::OK) {
+    SD.remove(cachePath);
+    out = "";
+  }
+  Serial.print("[reader] PDF extract result=");
+  Serial.print((int)result);
+  Serial.print(" textBytes=");
+  Serial.println(textBytes);
+  return result;
 }
 
 void restoreProgress() {
@@ -773,11 +964,13 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
         name = baseName(name);
         bool isEpub = endsWithIgnoreCase(name, ".epub");
         bool isTxt = endsWithIgnoreCase(name, ".txt");
+        bool isPdf = endsWithIgnoreCase(name, ".pdf");
         entry.close();
-        if (!isEpub && !isTxt) continue;
+        if (!isEpub && !isTxt && !isPdf) continue;
         ReaderBook b;
         b.filename = name;
         b.isEpub = isEpub;
+        b.isPdf = isPdf;
         b.onCard = true;
         b.progressPct = savedProgressPct(name);
         if (isEpub) {
@@ -807,6 +1000,7 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
     b.title = h.title.length() > 0 ? h.title : stripExtension(fn);
     b.filename = fn;
     b.isEpub = endsWithIgnoreCase(fn, ".epub");
+    b.isPdf = endsWithIgnoreCase(fn, ".pdf");
     b.onCard = false;
     b.progressPct = 0;
     list.push_back(b);
@@ -826,6 +1020,7 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   s_fontSize = settings.fontSize;
   s_scrollMode = settings.readerScrollMode;
   s_isEpub = book.isEpub;
+  s_isPdf = book.isPdf;
   s_current = book;
   s_text = "";
   s_lines.clear();
@@ -839,14 +1034,33 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   bool ok = false;
   if (book.isEpub) {
     EpubResult r = loadEpub(path, s_text);
-    if (r == EPUB_BLOCKED_DEFLATE) {
+    if (r == EPUB_UNSUPPORTED) {
       s_notice = kEpubBlockedMsg;
-      Serial.println("[reader] EPUB blocked: content is DEFLATED, no inflate in this build");
+      Serial.println("[reader] EPUB blocked: unsupported ZIP compression method");
       s_text = "";
       return false;
     }
     if (r != EPUB_OK) {
       Serial.println("[reader] EPUB could not be parsed");
+      return false;
+    }
+    ok = true;
+  } else if (book.isPdf) {
+    g_chapterTitles.push_back(book.title);
+    s_chapterStartChar.push_back(0);
+    PdfResult r = loadPdf(path, book.filename, s_text);
+    if (r == PdfResult::ENCRYPTED) {
+      s_notice = "This PDF is encrypted / password-protected — this "
+                 "reader cannot open it.";
+      return false;
+    }
+    if (r == PdfResult::NO_TEXT) {
+      s_notice = "No extractable text in this PDF — it may be scanned "
+                 "images. Convert it to TXT or EPUB first.";
+      return false;
+    }
+    if (r != PdfResult::OK) {
+      s_notice = "This PDF could not be read.";
       return false;
     }
     ok = true;
@@ -865,6 +1079,7 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   restoreProgress();
   s_open = true;
   Serial.print("[reader] opened ");
+  Serial.print(s_isPdf ? "PDF " : (s_isEpub ? "EPUB " : "TXT "));
   Serial.print(book.filename);
   Serial.print(" lines=");
   Serial.println((int)s_lines.size());
@@ -954,7 +1169,7 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
   if (s_cachedList.empty()) {
     Ui::text(kMargin, y, "No books yet. Tap Upload books above, add", 1);
     y += 24;
-    Ui::text(kMargin, y, ".txt / .epub files to /books on the TF card,", 1);
+    Ui::text(kMargin, y, ".txt / .epub / .pdf files to /books on the TF card,", 1);
     y += 24;
     Ui::text(kMargin, y, "or download a hosted book below.", 1);
     y += 24;
@@ -965,7 +1180,7 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
     if (rowY + kRowH > Ui::H - Ui::NAV_BAR_H) break;
     Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, kRowH - 8, false);
     Ui::text(kMargin + 8, rowY + 6, b.title, 2, true);
-    String sub = b.isEpub ? "EPUB" : "TXT";
+    String sub = b.isEpub ? "EPUB" : (b.isPdf ? "PDF" : "TXT");
     if (b.onCard) {
       sub += "  •  " + String(b.progressPct) + "% read";
     } else {

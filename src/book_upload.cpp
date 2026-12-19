@@ -1,4 +1,8 @@
-// book_upload.cpp — Upload your own EPUB/TXT files over local WiFi.
+// book_upload.cpp — Upload your own EPUB/TXT/PDF files over local WiFi.
+// The Upload screen shows a QR code of the upload URL (scan with
+// the phone camera) plus the URL as text; the web page supports
+// drag-and-drop (multiple files, sequential, with progress) and
+// a plain form fallback.
 // See book_upload.h for behaviour, security and EPUB notes.
 //
 // All device-screen drawing goes through Ui:: — no display.* /
@@ -12,6 +16,7 @@
 #include <SD.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include "qr_code.h"  // vendored ricmoo/QRCode (MIT, see header)
 #include <cstring>
 #include <vector>
 
@@ -81,7 +86,7 @@ bool endsWithIgnoreCase(const String &s, const char *suffix) {
 }
 
 // Sanitise an uploaded filename: basename only (no path traversal),
-// .epub/.txt only, unsafe characters replaced, length capped.
+// .epub/.txt/.pdf only, unsafe characters replaced, length capped.
 // Returns "" if the extension is not allowed.
 String sanitizeBookFilename(const String &raw) {
   String name = raw;
@@ -94,6 +99,7 @@ String sanitizeBookFilename(const String &raw) {
   String ext;
   if (endsWithIgnoreCase(name, ".epub")) ext = ".epub";
   else if (endsWithIgnoreCase(name, ".txt")) ext = ".txt";
+  else if (endsWithIgnoreCase(name, ".pdf")) ext = ".pdf";
   else return "";
 
   String stem = name.substring(0, name.length() - ext.length());
@@ -148,7 +154,7 @@ struct CardBook {
   uint32_t size = 0;
 };
 
-// Books currently in /books (same .epub/.txt filter as the Reader).
+// Books currently in /books (same .epub/.txt/.pdf filter as the Reader).
 std::vector<CardBook> listCardBooks() {
   std::vector<CardBook> books;
   if (!g_sdReady) return books;
@@ -162,7 +168,8 @@ std::vector<CardBook> listCardBooks() {
     if (slash >= 0) name = name.substring(slash + 1);
     bool isBook = !entry.isDirectory() &&
                   (endsWithIgnoreCase(name, ".epub") ||
-                   endsWithIgnoreCase(name, ".txt"));
+                   endsWithIgnoreCase(name, ".txt") ||
+                   endsWithIgnoreCase(name, ".pdf"));
     uint32_t size = isBook ? (uint32_t)entry.size() : 0;
     entry.close();
     if (isBook) books.push_back({name, size});
@@ -194,26 +201,89 @@ String pageHead(const String &title) {
        "input[type=file]{margin:.5em 0}.status{color:#555;font-size:.9em}"
        ".err{color:#b00;font-weight:bold}.ok{color:#070;font-weight:bold}"
        "li{margin:.4em 0}form.del{display:inline}form.del button{padding:.2em .7em;"
-       "font-size:.9em}</style></head><body>\n";
+       "font-size:.9em}"
+       "#drop{border:3px dashed #888;border-radius:12px;padding:2em 1em;"
+       "text-align:center;cursor:pointer;margin:1em 0}"
+       "#drop.over{border-color:#000;background:#eee}"
+       "#queue li{list-style:none;margin:.6em 0}progress{width:100%}"
+       "</style></head><body>\n";
   h += "<p class=\"status\">Device: E-ink Display &mdash; LILYGO T5 S3 Pro Lite</p>\n";
   return h;
 }
 
 String uploadFormAndList() {
   String page;
-  page += "<h2>Upload a book</h2>\n";
-  page += "<p>Choose one of your own <b>.epub</b> or <b>.txt</b> files. "
-          "It is saved to the TF card (<code>/books</code>) and shows up "
-          "in the Reader when you exit the Upload screen on the device. "
-          "One file at a time; a name that already exists is kept as "
-          "<code>name-1</code>, <code>name-2</code>, etc.</p>\n";
-  page += "<form method=\"POST\" action=\"/upload\" "
+  page += "<h2>Upload books</h2>\n";
+  page += "<p>Drop your own <b>.epub</b>, <b>.txt</b> or <b>.pdf</b> "
+          "files below, or tap to choose them. Several files at once "
+          "is fine — they upload one after another. Each is saved to "
+          "the TF card (<code>/books</code>) and shows up in the "
+          "Reader when you exit the Upload screen on the device. A "
+          "name that already exists is kept as <code>name-1</code>, "
+          "<code>name-2</code>, etc.</p>\n";
+  // Drag-and-drop zone + picker (JS). The plain form under it is
+  // the no-JS fallback (one file at a time).
+  page += "<div id=\"drop\">Drop book files here<br>"
+          "<span class=\"status\">or tap to choose (.epub / .txt / .pdf)"
+          "</span></div>\n";
+  page += "<ul id=\"queue\"></ul>\n";
+  page += "<p id=\"done\" class=\"ok\" hidden>All done. "
+          "<button type=\"button\" onclick=\"location.reload()\">"
+          "Reload list</button></p>\n";
+  page += "<form id=\"plain\" method=\"POST\" action=\"/upload\" "
           "enctype=\"multipart/form-data\">\n";
-  page += "<input type=\"file\" name=\"book\" accept=\".epub,.txt\" required><br>\n";
+  page += "<input id=\"picker\" type=\"file\" name=\"book\" "
+          "accept=\".epub,.txt,.pdf\" multiple required><br>\n";
   page += "<button type=\"submit\">Upload</button>\n</form>\n";
-  page += "<p class=\"status\">Note: TXT always opens in this build. "
-          "Some EPUBs use compression this build cannot open yet and "
-          "will show &ldquo;convert to TXT&rdquo; in the Reader.</p>\n";
+  page += "<p class=\"status\">EPUB, TXT and PDF all open in the "
+          "Reader. PDFs are read as extracted text: scanned / "
+          "image-only PDFs have no text to extract.</p>\n";
+  page += R"JS(<script>
+(function(){
+var drop=document.getElementById('drop'),picker=document.getElementById('picker'),
+queue=document.getElementById('queue'),done=document.getElementById('done'),
+form=document.getElementById('plain'),files=[],busy=false;
+function okName(n){return /\.(epub|txt|pdf)$/i.test(n);}
+function enqueue(list){
+  for(var i=0;i<list.length;i++){
+    var f=list[i],li=document.createElement('li');
+    if(!okName(f.name)){li.innerHTML='<span class="err">Skipped (only .epub/.txt/.pdf): </span>';li.appendChild(document.createTextNode(f.name));queue.appendChild(li);continue;}
+    li.appendChild(document.createTextNode(f.name+' '));
+    var bar=document.createElement('progress');bar.max=100;bar.value=0;
+    var st=document.createElement('span');st.className='status';st.textContent='waiting';
+    li.appendChild(bar);li.appendChild(st);queue.appendChild(li);
+    files.push({file:f,bar:bar,st:st});
+  }
+  done.hidden=true;next();
+}
+function next(){
+  if(busy)return;
+  var item=files.shift();
+  if(!item){done.hidden=false;return;}
+  busy=true;item.st.textContent='uploading...';
+  var fd=new FormData();fd.append('book',item.file,item.file.name);
+  var xhr=new XMLHttpRequest();
+  xhr.open('POST','/upload');
+  xhr.setRequestHeader('X-Upload-Ajax','1');
+  xhr.upload.onprogress=function(e){if(e.lengthComputable)item.bar.value=Math.round(e.loaded*100/e.total);};
+  xhr.onload=function(){
+    busy=false;
+    if(xhr.status>=200&&xhr.status<300){item.bar.value=100;item.st.innerHTML='<span class="ok">done</span> '+xhr.responseText;}
+    else{item.st.innerHTML='<span class="err">failed</span> '+xhr.responseText;}
+    next();
+  };
+  xhr.onerror=function(){busy=false;item.st.innerHTML='<span class="err">failed (connection)</span>';next();};
+  xhr.send(fd);
+}
+drop.addEventListener('click',function(){picker.click();});
+['dragenter','dragover'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.add('over');});});
+['dragleave','drop'].forEach(function(ev){drop.addEventListener(ev,function(e){e.preventDefault();drop.classList.remove('over');});});
+drop.addEventListener('drop',function(e){enqueue(e.dataTransfer.files);});
+picker.addEventListener('change',function(){enqueue(picker.files);picker.value='';});
+form.addEventListener('submit',function(e){e.preventDefault();enqueue(picker.files);});
+})();
+</script>
+)JS";
 
   std::vector<CardBook> books = listCardBooks();
   page += "<h2>Books on the card (" + String((int)books.size()) + ")</h2>\n";
@@ -267,7 +337,7 @@ void handleUploadFile() {
       g_uploadError = "No SD card in the device.";
     } else if (g_uploadName.length() == 0) {
       g_uploadRejected = true;
-      g_uploadError = "Only .epub and .txt files are accepted.";
+      g_uploadError = "Only .epub, .txt and .pdf files are accepted.";
     } else {
       SD.mkdir(BOOKS_DIR);
       SD.remove(kTmpPath);  // stale temp from an aborted upload
@@ -354,18 +424,30 @@ void handleUploadDone() {
     Serial.print("[book-upload] failed: ");
     Serial.println(g_uploadError);
   }
+  if (server.hasHeader("X-Upload-Ajax")) {
+    // Drag-and-drop queue: short status, no full page.
+    server.send(ok ? 200 : 400, "text/plain",
+                ok ? finalName + " (" + formatSize(g_uploadBytes) + ")"
+                   : g_uploadError);
+    return;
+  }
   page += uploadFormAndList();
   server.send(ok ? 200 : 400, "text/html", page);
 }
 
 void handleDelete() {
-  // Same sanitising as upload: basename only, .epub/.txt only, so
+  // Same sanitising as upload: basename only, .epub/.txt/.pdf only, so
   // this can only ever remove a book inside /books.
   String name = sanitizeBookFilename(server.arg("name"));
   String page = pageHead("Delete — E-ink Display");
   bool ok = false;
   if (g_sdReady && name.length() > 0) {
     ok = SD.remove(String(BOOKS_DIR) + "/" + name);
+    if (ok && endsWithIgnoreCase(name, ".pdf")) {
+      // Drop the extracted-text cache sidecar too (see reader.cpp).
+      String stem = name.substring(0, name.length() - 4);
+      SD.remove(String(BOOKS_DIR) + "/.cache/" + stem + ".txt");
+    }
   }
   if (ok) {
     g_changed = true;
@@ -392,6 +474,8 @@ void handleNotFound() {
 
 void registerRoutes() {
   if (g_routesRegistered) return;
+  static const char *kHeaders[] = {"X-Upload-Ajax"};
+  server.collectHeaders(kHeaders, 1);
   server.on("/", HTTP_GET, handleRoot);
   server.on("/upload", HTTP_POST, handleUploadDone, handleUploadFile);
   server.on("/delete", HTTP_POST, handleDelete);
@@ -495,6 +579,50 @@ String bookUploadUrl() {
   return "http://" + ip.toString() + "/";
 }
 
+// Draw a QR code encoding `url`, centred horizontally with its top
+// at y, at most maxSize px square (quiet zone included). Returns
+// the drawn size in px, or 0 if generation failed / it would be
+// too small to scan (caller falls back to text-only). Black
+// modules on a white quiet zone, horizontal runs merged so the
+// (future) real display gets far fewer fill calls.
+int16_t drawQrCode(const String &url, int16_t y, int16_t maxSize) {
+  // URL is short (http://192.168.4.1/ etc.); version 4-6 at ECC_LOW
+  // holds it easily. Try smallest first for the biggest modules.
+  for (uint8_t version = 4; version <= 6; version++) {
+    uint8_t modules[512];  // qrcode_getBufferSize(6) = 211
+    QRCode qr;
+    if (qrcode_initText(&qr, modules, version, ECC_LOW, url.c_str()) != 0)
+      continue;  // too long for this version: try the next
+    int16_t total = qr.size + 8;  // 4-module quiet zone each side
+    int16_t scale = maxSize / total;
+    if (scale < 4) return 0;  // too small to scan reliably
+    int16_t drawn = total * scale;
+    int16_t x0 = (Ui::W - drawn) / 2;
+    Ui::filledRect(x0, y, drawn, drawn, false);  // white + quiet zone
+    for (uint8_t row = 0; row < qr.size; row++) {
+      int16_t runStart = -1;
+      for (uint8_t col = 0; col <= qr.size; col++) {
+        bool dark = col < qr.size && qrcode_getModule(&qr, col, row);
+        if (dark && runStart < 0) runStart = col;
+        if (!dark && runStart >= 0) {
+          Ui::filledRect(x0 + (runStart + 4) * scale, y + (row + 4) * scale,
+                         (col - runStart) * scale, scale, true);
+          runStart = -1;
+        }
+      }
+    }
+    Serial.print("[book-upload] QR drawn: ");
+    Serial.print(url);
+    Serial.print(" version=");
+    Serial.print(version);
+    Serial.print(" px=");
+    Serial.println(drawn);
+    return drawn;
+  }
+  Serial.println("[book-upload] QR generation failed, text-only");
+  return 0;
+}
+
 void bookUploadDraw(const String &timeStr, uint8_t batteryPct) {
   Ui::clear();
   Ui::statusBar(timeStr, batteryPct, g_serving);
@@ -514,49 +642,47 @@ void bookUploadDraw(const String &timeStr, uint8_t batteryPct) {
                          2) * 20 + 16;
     y += Ui::textWrapped(12, y, Ui::W - 24,
                          "Exit and try again.", 2) * 20;
-  } else if (g_usingAp) {
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "1. On your phone or laptop, join this WiFi:", 2) * 20 + 8;
-    Ui::textCentered(0, y, Ui::W, UPLOAD_AP_SSID, 3, true);
-    y += 44;
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "2. Open this address (it may pop up by itself):", 2) * 20 + 8;
-    Ui::textCentered(0, y, Ui::W, bookUploadUrl(), 3, true);
-    y += 52;
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "3. Choose your own .epub or .txt file and tap Upload.", 2) * 20;
   } else {
-    String step1 = "1. Phone or laptop on the same WiFi";
-    if (WiFi.SSID().length() > 0) step1 += " (" + WiFi.SSID() + ")";
-    step1 += ".";
-    y += Ui::textWrapped(12, y, Ui::W - 24, step1, 2) * 20 + 8;
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "2. Open this address:", 2) * 20 + 8;
-    Ui::textCentered(0, y, Ui::W, bookUploadUrl(), 3, true);
-    y += 52;
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "3. Choose your own .epub or .txt file and tap Upload.", 2) * 20;
+    // Step 1: get on the right WiFi.
+    if (g_usingAp) {
+      Ui::textCentered(0, y, Ui::W, "1. Join this WiFi first:", 2);
+      y += 30;
+      Ui::textCentered(0, y, Ui::W, UPLOAD_AP_SSID, 3, true);
+      y += 44;
+    } else {
+      String step1 = "1. Same WiFi as this device";
+      if (WiFi.SSID().length() > 0) step1 += ": " + WiFi.SSID();
+      Ui::textCentered(0, y, Ui::W, step1, 2);
+      y += 36;
+    }
+    // Step 2: scan the QR (URL also shown as text underneath).
+    Ui::textCentered(0, y, Ui::W, "2. Scan with your phone camera:", 2);
+    y += 34;
+    int16_t qrRoom = exitY() - y - 150;  // URL + step 3 + result below
+    int16_t qrSize = drawQrCode(bookUploadUrl(), y,
+                                qrRoom < 400 ? qrRoom : 400);
+    if (qrSize > 0) {
+      y += qrSize + 14;
+    } else {
+      // QR failed: big URL as the fallback.
+      y += 16;
+    }
+    Ui::textCentered(0, y, Ui::W, bookUploadUrl(), qrSize > 0 ? 2 : 3, true);
+    y += qrSize > 0 ? 34 : 52;
+    Ui::textCentered(0, y, Ui::W,
+                     "3. Drop or choose your .epub / .txt / .pdf files", 1);
+    y += 24;
   }
 
-  if (g_serving) {
-    y += 24;
-    y += Ui::textWrapped(12, y, Ui::W - 24,
-                         "The page lists the books on the card and can "
-                         "delete them too. It only runs while this "
-                         "screen is open.", 1) * 12;
-  }
-  if (g_uploadedCount > 0) {
-    y += 20;
+  if (g_uploadedCount > 0 && y < exitY() - 56) {
     Ui::text(12, y, String(g_uploadedCount) + " uploaded this time", 2, true);
     y += 28;
   }
-  if (g_lastResult.length() > 0) {
-    y += 8;
+  if (g_lastResult.length() > 0 && y < exitY() - 28) {
     Ui::textWrapped(12, y, Ui::W - 24, g_lastResult, 1);
   }
 
   Ui::button(kExitX, exitY(), kExitW, kExitH, "Exit — back to Reader");
-  Ui::footerHint("Home circle also exits and stops the upload page.");
   Ui::refresh(false);
 }
 

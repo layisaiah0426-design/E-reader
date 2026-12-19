@@ -12,16 +12,21 @@
 //      screen (books live in BOOKS_DIR "/books" on the TF card).
 //   2. If WiFi is already connected, or a saved network (Las Vegas /
 //      Rexburg, via wifi_setup Preferences) is in range, the page
-//      is served on that network and the screen shows its
-//      http://<device-IP>/ URL — open it on a phone/laptop on the
-//      same WiFi.
+//      is served on that network.
 //   3. Otherwise the device starts its own open access point
 //      (UPLOAD_AP_SSID "EINK-UPLOAD", same pattern as the EINK-SETUP
-//      hotspot) with captive-portal DNS; join it on the phone and
-//      open http://192.168.4.1/.
+//      hotspot) with captive-portal DNS; join it on the phone first.
+//   Either way the Upload screen shows a QR code encoding the exact
+//   upload URL (http://<device-IP>/ or http://192.168.4.1/) — scan
+//   it with the phone camera to open the page — with the URL and
+//   short instructions as text too. If QR generation ever fails,
+//   the screen falls back to the big text URL.
 //
-// The web page is a plain HTML multipart form accepting ONE .epub
-// or .txt file at a time (your own files). Other extensions are
+// The web page has a drag-and-drop zone (tap = file picker on a
+// phone): drop/choose several .epub/.txt/.pdf files (your own
+// files) and they upload one after another with a progress bar
+// each; a plain multipart form remains as the no-JS fallback.
+// Other extensions are
 // rejected, the filename is sanitised (basename only, no path
 // traversal), and the upload is streamed in chunks to a temp file
 // on the SD card, then renamed into "/books" — the exact folder
@@ -42,10 +47,10 @@
 // upload pattern; exit the screen when done. Nothing is sent to
 // the internet and no book content is downloaded or hosted here.
 //
-// EPUB note: uploading an .epub stores it on the card, but this
-// build's Reader still only opens STORED (uncompressed) EPUB
-// entries — a DEFLATED EPUB shows "convert to TXT" (see reader.h).
-// TXT always opens.
+// Format note: uploaded .epub files open in the Reader, including
+// the usual DEFLATED (compressed) entries — see reader.h. TXT
+// always opens. PDF opens as extracted text (best-effort; scanned
+// PDFs have no text — see pdf_text.h).
 //
 
 #include <Arduino.h>
@@ -73,8 +78,9 @@ bool bookUploadSdReady();  // SD card present at begin()
 bool bookUploadUsingAp();  // true = EINK-UPLOAD AP, false = home WiFi
 String bookUploadUrl();    // "http://192.168.x.x/" or "" if not serving
 
-// Draw the Upload screen (status bar, instructions, URL, last
-// upload result, Exit button) through Ui::.
+// Draw the Upload screen (status bar, instructions, QR code of the
+// upload URL + URL as text, last upload result, Exit button)
+// through Ui::.
 void bookUploadDraw(const String &timeStr, uint8_t batteryPct);
 
 // Tap handler. Returns true only if the Exit button was tapped

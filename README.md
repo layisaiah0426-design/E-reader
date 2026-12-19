@@ -3,7 +3,8 @@
 Arduino firmware for Isaiah's LILYGO T5 E-Paper S3 Pro Lite e-ink
 device. The app layer is implemented — Calendar, Digest, News,
 Homework, Flashcards, Habits, Weather, Capture, Settings, Control
-Center, Spotify remote, all 9 games, Reader (TXT + stored-only EPUB),
+Center, Spotify remote, all 9 games, Reader (TXT + EPUB incl. deflated
+entries + PDF text extraction),
 upload-your-own-books over local WiFi, and hotspot WiFi setup — but the **display is not wired up yet**
 (the GxEPD2 constructor is intentionally commented out pending the
 Lite pinmap confirmation), so this is **not yet install-ready**.
@@ -42,7 +43,7 @@ No GPS, no LoRa on the Lite. WiFi + BLE 5 only.
   page (a book, etc.) because e-ink holds the image with no power.
 - Home circle (capacitive): Home. io21 button: warm backlight on/off.
   RST / BOOT are not daily buttons.
-- Books: upload your own .epub/.txt files yourself over local WiFi
+- Books: upload your own .epub/.txt/.pdf files yourself over local WiFi
   (Reader -> Upload books, see below), copy them straight onto the TF
   card, or send a book file to the assistant to be hosted for the
   device to download. TF card is the main book store.
@@ -85,7 +86,7 @@ click Upload.
 3. The device saves both networks, restarts, connects, and fetches the
    hosted JSON.
 4. Add your own books: Reader -> **Upload books** (below), copy
-   .epub/.txt files into `/books` on the TF card, or send a book file
+   .epub/.txt/.pdf files into `/books` on the TF card, or send a book file
    to the assistant — it will be hosted and the device downloads it to
    the SD card on the next Refresh.
 
@@ -98,17 +99,21 @@ page itself:
    card = the Upload screen says so and nothing starts.
 2. On the device: **Reader -> Upload books** (also in Settings, and
    in Reader per-app settings).
-3. If a saved WiFi network is in range, the screen shows an address
-   like `http://192.168.1.123/` — open it on a phone/laptop on the
-   same WiFi. If no known WiFi is available, the device makes its
-   own WiFi, **EINK-UPLOAD**: join it on your phone, then open
-   `http://192.168.4.1/` (the page may pop up by itself).
-4. Choose one of your own **.epub** or **.txt** files and tap
-   Upload. Other file types are rejected. The file streams to the
-   card (64 MB cap); a name that already exists is kept as
-   `name-1`, `name-2`, etc. instead of overwriting. The page shows
-   success/failure with the filename and size, lists the books on
-   the card, and can delete them.
+3. The screen shows a **QR code** of the upload address — scan it
+   with your phone camera to open the page (the address, like
+   `http://192.168.1.123/`, is also shown as text underneath). If
+   no known WiFi is available, the device makes its own WiFi,
+   **EINK-UPLOAD**: join that on your phone first, then scan the
+   QR code (it opens `http://192.168.4.1/`; the page may also pop
+   up by itself).
+4. **Drop your own .epub / .txt / .pdf files onto the page**, or
+   tap to choose them — several at once is fine, they upload one
+   after another with a progress bar each (a plain form remains
+   for browsers without JavaScript). Other file types are
+   rejected. Files stream to the card (64 MB cap each); a name
+   that already exists is kept as `name-1`, `name-2`, etc. instead
+   of overwriting. The page shows success/failure per file, lists
+   the books on the card, and can delete them.
 5. Tap **Exit** on the device (or the Home circle). The upload page
    stops, and the Reader re-scans `/books` — new books are in the
    list, no reboot needed.
@@ -116,9 +121,15 @@ page itself:
 Notes: the upload page only runs while the Upload screen is open;
 while it is open, anyone on the same WiFi (or in range of the open
 EINK-UPLOAD hotspot) could open it, so exit when done. Copying
-files directly onto the TF card in `/books` also works. TXT always
-opens; some EPUBs use compression this build cannot open yet and
-show "convert to TXT" in the Reader (see Status).
+files directly onto the TF card in `/books` also works. EPUB
+(including the usual compressed/deflated entries), TXT and PDF all
+open in the Reader. PDF support is best-effort **text extraction**
+on the device (FlateDecode content streams, Tj/TJ text): normal
+text PDFs read like a TXT book, with the extracted text cached in
+`/books/.cache/` so re-opening is fast. Scanned / image-only PDFs
+have no text to extract and show a clear message instead of blank
+pages; PDFs with custom-encoded fonts may extract garbled text;
+encrypted / password-protected PDFs are refused (no decryption).
 
 ## Hosted-page JSON format
 
@@ -226,8 +237,11 @@ e-ink-firmware/
     spotify.h / .cpp         Spotify remote (Now Playing + queue)
     games_a.h / .cpp         Chess, Sudoku, Solitaire, Minesweeper
     games_b.h / .cpp         2048, Blackjack, Trail West, Pixel Pet, Poker
-    reader.h / .cpp          EPUB/TXT reader + WiFi book download
+    reader.h / .cpp          EPUB/TXT/PDF reader + WiFi book download
+    pdf_text.h / .cpp        best-effort PDF text extraction
     book_upload.h / .cpp     upload your own books over local WiFi
+                             (QR code on screen, drag-and-drop page)
+    qr_code.h / .c           vendored QR encoder (ricmoo, MIT)
     wifi_setup.h / .cpp      hotspot setup web page (first boot)
   docs/
     DESIGN.md                full locked design list
@@ -241,8 +255,9 @@ e-ink-firmware/
 
 **Compiles: YES.** `pio run` (PlatformIO Core 6.2.0, framework-arduinoespressif32
 ~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — last verified
-2026-12-19 (upload your own books added). `firmware.bin` 1,352,432
-bytes; RAM 16.7% (54,812 / 327,680), Flash 39.6% (1,324,240 / 3,342,336). 12 compiler warnings, all reviewed
+2026-12-19 (QR upload screen + drag-and-drop + PDF text extraction
+added; EPUB deflate inflate included). `firmware.bin` 1,360,512
+bytes; RAM 16.7% (54,812 / 327,680), Flash 39.9% (1,331,960 / 3,342,336). 12 compiler warnings, all reviewed
 and benign: 4× "possibly dangling reference" false positives on ArduinoJson
 `doc["x"] | ""` (values are copied into Strings while the document is
 alive), 4× int→int16_t narrowing on small screen coordinates, 2×
@@ -291,11 +306,16 @@ Implemented:
 - Reader: TXT books from the SD card, page + endless Scroll modes,
   font size from Settings, page % + time left, progress saved per
   book, WiFi book download to SD (streamed, 4 KB chunks), and
-  **Upload books**: upload your own .epub/.txt from phone/laptop
-  over local WiFi (known network, else the EINK-UPLOAD AP) straight
-  to `/books` on the card, with list + delete on the web page;
-  server runs only while the Upload screen is open, Reader
-  re-scans on exit (no reboot)
+  **Upload books**: upload your own .epub/.txt/.pdf from
+  phone/laptop over local WiFi (known network, else the
+  EINK-UPLOAD AP) straight to `/books` on the card — scan the QR
+  code on the Upload screen to open the page, then drag-and-drop
+  (multiple files, sequential, progress per file) or tap to
+  choose; list + delete on the web page; server runs only while
+  the Upload screen is open, Reader re-scans on exit (no reboot).
+  PDF books open as extracted text (cached in `/books/.cache/`),
+  paginated like TXT/EPUB; scanned PDFs show a clear no-text
+  message, encrypted PDFs are refused
 - General timer: presets 5/15/25/45 + custom, on done the screen
   flashes 1 second and displays "Timer Done"
 - Spotify remote: Now Playing + queue display, play/pause/skip/volume
@@ -329,10 +349,12 @@ TODO (not implemented — see `docs/DESIGN.md`):
   (Again = relearn today, not Anki-style minute steps); a card is
   identified by deck + front text, so editing a front in Notion
   starts that card over.
-- **EPUB deflate**: only STORED (uncompressed) EPUB entries open;
-  DEFLATED entries show "This EPUB uses compression this build cannot
-  open — convert to TXT". Most real EPUBs are deflated — add a
-  miniz/inflate implementation for full EPUB support. TXT always works.
+- **EPUB**: STORED and DEFLATED (method 8) entries open — deflated
+  entries stream through `src/inflate.*` (bounded ~40 KB buffers +
+  window, 16 MB cap per entry). Chapter XHTML is stripped to plain
+  text (no images/CSS); the whole book's text is held in RAM once
+  open, as with TXT. Other ZIP compression methods show "This EPUB
+  uses compression this build cannot open — convert to TXT".
 - **Time**: read the time/date from the PCF8563 RTC (synced by WiFi);
   the sketch currently uses the hosted JSON's `generated_at`.
 - **Touch**: wire the GT911 touch controller to `onTouch()` /

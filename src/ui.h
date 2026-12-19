@@ -37,6 +37,9 @@ void textCentered(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size
 // Word-wrap into width w; returns the number of lines drawn.
 int textWrapped(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size = 2, uint8_t lineH = 0);
 void rect(int16_t x, int16_t y, int16_t w, int16_t h, bool filled = false);
+// Solid fill, black (default) or white. Used e.g. for QR modules
+// + quiet zone on the Upload screen.
+void filledRect(int16_t x, int16_t y, int16_t w, int16_t h, bool black = true);
 void line(int16_t x1, int16_t y1, int16_t x2, int16_t y2);
 void hline(int16_t x, int16_t y, int16_t w);
 void circle(int16_t x, int16_t y, int16_t r, bool filled = false);

@@ -82,6 +82,14 @@ void rect(int16_t x, int16_t y, int16_t w, int16_t h, bool filled) {
   Serial.println(filled ? ",filled)" : ")");
 }
 
+void filledRect(int16_t x, int16_t y, int16_t w, int16_t h, bool black) {
+  // Real display: fillRect(x, y, w, h, black ? GxEPD_BLACK : GxEPD_WHITE).
+  Serial.print("[ui] filledRect(");
+  Serial.print(x); Serial.print(","); Serial.print(y);
+  Serial.print(","); Serial.print(w); Serial.print("x"); Serial.print(h);
+  Serial.println(black ? ",black)" : ",white)");
+}
+
 void line(int16_t x1, int16_t y1, int16_t x2, int16_t y2) {
   Serial.print("[ui] line(");
   Serial.print(x1); Serial.print(","); Serial.print(y1);

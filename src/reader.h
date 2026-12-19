@@ -1,6 +1,6 @@
 #pragma once
 //
-// reader.h — Reader: EPUB/TXT books from the TF card, book download
+// reader.h — Reader: EPUB/TXT/PDF books from the TF card, book download
 // over WiFi to SD, page + scroll modes.
 //
 // Layout (locked): status bar on top, chapter/book title under it,
@@ -8,22 +8,32 @@
 // of every reading page. Full refresh every 4th page turn
 // (FULL_REFRESH_EVERY_N_TURNS in config.h).
 //
-// ---------------------------------------------------------------- EPUB LIMIT
-// EPUB support in this build is PARTIAL, by design — stated honestly:
+// ---------------------------------------------------------------- EPUB
 //   * The ZIP central directory is parsed and container.xml / OPF
 //     manifest / spine are honoured, so multi-chapter books open in
 //     the right order with chapter titles.
-//   * STORED (method 0) ZIP entries are extracted fully.
-//   * DEFLATED (method 8) entries are NOT supported: this Arduino
-//     environment has no inflate library wired in, and no inflate
-//     implementation is bundled here. If any content file the book
-//     needs (container.xml, the OPF, or an XHTML chapter) is deflated,
-//     readerOpenBook() returns false and the screen shows:
+//   * STORED (method 0) and DEFLATED (method 8) ZIP entries both open:
+//     deflated entries stream through the inflater in src/inflate.*
+//     (bounded ~40 KB of buffers + window; output is appended to the
+//     book text in 4 KB chunks). Entries over 16 MB decompressed are
+//     refused. Any other ZIP compression method makes
+//     readerOpenBook() return false and the screen shows:
 //       "This EPUB uses compression this build cannot open — convert to TXT"
-//     Most EPUBs produced by real publishers/tools ARE deflated, so in
-//     practice most EPUBs will hit this message until a miniz/inflate
-//     implementation is added. TXT books always work. Do NOT claim full
-//     EPUB support for this build.
+//   * Chapter XHTML is stripped to plain text (no images/CSS/fonts).
+//     The whole book's text is held in RAM once open, as with TXT.
+// ---------------------------------------------------------------------------
+//
+// ---------------------------------------------------------------- PDF
+//   * Best-effort text extraction on-device (src/pdf_text.*):
+//     FlateDecode content streams are inflated and Tj/TJ/'/" text
+//     is pulled out, then paginated exactly like TXT/EPUB (same
+//     tap/swipe/scroll/font/%/time-left). Extracted text is cached
+//     in /books/.cache/<name>.txt (validated against the PDF size)
+//     so re-opening is fast.
+//   * Honest limits: scanned/image PDFs extract no text and show
+//     a clear message instead of blank pages; custom-encoded
+//     fonts may extract garbled text; encrypted PDFs are refused
+//     (no decryption / DRM stripping). See pdf_text.h.
 // ---------------------------------------------------------------------------
 //
 // Progress is saved per book with Store::saveGame("reader:<filename>", ...)
@@ -45,11 +55,12 @@ struct ReaderBook {
   String title;     // filename without extension, or EPUB <dc:title> if parsed
   String filename;  // basename only, e.g. "pride-and-prejudice.txt"
   bool isEpub = false;
+  bool isPdf = false;
   bool onCard = false;  // false = hosted only, needs download
   int progressPct = 0;  // 0-100, from saved progress (on-card books only)
 };
 
-// Scan BOOKS_DIR ("/books") on the SD card for .txt / .epub files and
+// Scan BOOKS_DIR ("/books") on the SD card for .txt / .epub / .pdf files and
 // append hosted books from `hostedBooks` that are not yet on the card
 // (onCard=false, with a Download button in the list). Returns the
 // combined list; the same list is what readerDraw() shows and
@@ -58,8 +69,9 @@ struct ReaderBook {
 std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks);
 
 // Load + paginate a book and restore its saved progress. Returns false
-// if the file cannot be opened, or if an EPUB needs deflate support
-// (see the EPUB LIMIT note above — the reason is shown on screen).
+// if the file cannot be opened, if an EPUB uses an unsupported ZIP
+// compression method, or if a PDF is encrypted / has no extractable
+// text (see notes above — a clear message is shown on screen).
 // The book must be on the card (onCard=true); use downloadBook() first
 // for hosted-only books.
 bool readerOpenBook(const ReaderBook &book, const Settings &settings);
@@ -71,7 +83,7 @@ void readerCloseBook();
 void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected);
 
 // List tap: open a book / start a download / "Upload books" button
-// (top of the list — upload your own .epub/.txt, see book_upload.h).
+// (top of the list — upload your own .epub/.txt/.pdf, see book_upload.h).
 // Reading tap, page mode:
 //   tap left third = previous page, right third = next page
 //   (middle third is unhandled).

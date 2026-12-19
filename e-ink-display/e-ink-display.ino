@@ -25,9 +25,11 @@
  *    Inspired by the Rekadeck; still a multi-app device, and the
  *    no-auto-timeout rule stands (power = Shelby photo).
  *  - Upload books (Reader list / Settings): Isaiah uploads his own
- *    .epub/.txt files from phone/laptop over local WiFi (known
+ *    .epub/.txt/.pdf files from phone/laptop over local WiFi (known
  *    network, or the device's EINK-UPLOAD AP) straight to /books
- *    on the TF card. Server runs only while that screen is open.
+ *    on the TF card. Upload screen shows a QR code of the upload
+ *    URL to scan; page supports drag-and-drop. PDF books open as
+ *    extracted text. Server runs only while that screen is open.
  */
 
 #include <Arduino.h>

@@ -59,7 +59,7 @@ static const char SETUP_AP_PASS[] = "";  // open AP for setup
 
 // Book upload (Reader -> Upload books): served on known WiFi when
 // available; otherwise the device makes this AP and the phone joins
-// it to upload your own .epub/.txt files. Only while that screen is
+// it to upload your own .epub/.txt/.pdf files. Only while that screen is
 // open. See src/book_upload.h.
 static const char UPLOAD_AP_SSID[] = "EINK-UPLOAD";
 static const char UPLOAD_AP_PASS[] = "";  // open AP for upload
