@@ -122,6 +122,8 @@ enum SettingRow : uint8_t {
   ROW_LIBRARY_VIEW,
   ROW_LIBRARY_SORT,
   ROW_LIBRARY_FILTER,
+  ROW_READER_DYSLEXIA,
+  ROW_READER_RULER,
   ROW_UPLOAD_BOOKS,  // action row (not a setting): opens book upload
   ROW_SOFTWARE_UPDATE,  // action row: opens OTA update screen
   ROW_COUNT
@@ -129,7 +131,7 @@ enum SettingRow : uint8_t {
 
 // Largest per-app row list (Reader, below). Sizes the row-id
 // buffer in perAppSettingsDraw and the g_perAppRows hit list.
-static const uint8_t MAX_PER_APP_ROWS = 12;
+static const uint8_t MAX_PER_APP_ROWS = 14;
 
 String settingRowLabel(uint8_t row) {
   switch (row) {
@@ -154,6 +156,8 @@ String settingRowLabel(uint8_t row) {
     case ROW_LIBRARY_VIEW: return "Library view";
     case ROW_LIBRARY_SORT: return "Library sort";
     case ROW_LIBRARY_FILTER: return "Library filter";
+    case ROW_READER_DYSLEXIA: return "Dyslexia-friendly";
+    case ROW_READER_RULER: return "Reading ruler";
     case ROW_UPLOAD_BOOKS: return "Upload books";
     case ROW_SOFTWARE_UPDATE: return "Software update";
     default: return "";
@@ -184,6 +188,8 @@ String settingRowValue(uint8_t row, const Settings &s) {
     case ROW_LIBRARY_VIEW: return s.libraryCoverView ? "Covers" : "List";
     case ROW_LIBRARY_SORT: return librarySortLabel(s.librarySort);
     case ROW_LIBRARY_FILTER: return libraryFilterLabel(s.libraryFilter);
+    case ROW_READER_DYSLEXIA: return onOff(s.readerDyslexiaPreset);
+    case ROW_READER_RULER: return onOff(s.readerRuler);
     case ROW_UPLOAD_BOOKS: return "Open >";
     case ROW_SOFTWARE_UPDATE: return String(FIRMWARE_VERSION) + " >";
     default: return "";
@@ -275,6 +281,12 @@ bool applySettingRow(uint8_t row, Settings &s) {
     case ROW_LIBRARY_FILTER:
       s.libraryFilter = (uint8_t)((s.libraryFilter + 1) % 4);
       return true;
+    case ROW_READER_DYSLEXIA:
+      applyReaderDyslexiaPreset(s, !s.readerDyslexiaPreset);
+      return true;
+    case ROW_READER_RULER:
+      s.readerRuler = !s.readerRuler;
+      return true;
     case ROW_UPLOAD_BOOKS:
     case ROW_SOFTWARE_UPDATE:
       return false;  // action rows: settingsTap reports 2 / 3
@@ -314,6 +326,8 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
     add(ROW_LIBRARY_VIEW);
     add(ROW_LIBRARY_SORT);
     add(ROW_LIBRARY_FILTER);
+    add(ROW_READER_DYSLEXIA);
+    add(ROW_READER_RULER);
     add(ROW_UPLOAD_BOOKS);
   } else if (appName.equalsIgnoreCase("Timer")) {
     add(ROW_TIMER_FLASH);
@@ -695,7 +709,7 @@ void perAppSettingsDraw(const String &appName, Settings &s) {
     return;
   }
   int16_t y = CONTENT_Y + 56;  // 92 on the 540x960 panel
-  // 12 Reader rows at 54px end at 92 + 648 = 740, well above
+  // 14 Reader rows at 54px end at 92 + 756 = 848, above
   // the nav bar at 916, so no smaller row height is needed.
   const int16_t rowH = 54;
   for (uint8_t i = 0; i < n; i++) {

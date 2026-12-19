@@ -86,6 +86,8 @@ bool saveSettings(const Settings &s) {
   doc["libraryCoverView"] = s.libraryCoverView;
   doc["librarySort"] = s.librarySort;
   doc["libraryFilter"] = s.libraryFilter;
+  doc["readerDyslexiaPreset"] = s.readerDyslexiaPreset;
+  doc["readerRuler"] = s.readerRuler;
   String out;
   serializeJson(doc, out);
   return saveJson("settings", out);
@@ -119,6 +121,8 @@ Settings loadSettings() {
   s.libraryCoverView = doc["libraryCoverView"] | false;
   s.librarySort = doc["librarySort"] | 0;
   s.libraryFilter = doc["libraryFilter"] | 0;
+  s.readerDyslexiaPreset = doc["readerDyslexiaPreset"] | false;
+  s.readerRuler = doc["readerRuler"] | false;
   return s;
 }
 

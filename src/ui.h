@@ -49,6 +49,17 @@ void filledRect(int16_t x, int16_t y, int16_t w, int16_t h, bool black = true);
 // Grey fill, level 0 = black .. 15 = white (panel has 16 grey
 // levels). Used for the Reader light-grey theme + cover placeholders.
 void greyRect(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t level);
+// Draw a raw 4bpp grey image (srcW x srcH, high nibble = left
+// pixel, 0 = black .. 15 = white) scaled nearest-neighbour into
+// x/y/w/h. Used for book covers (src/book_cover.*).
+void greyImage(int16_t x, int16_t y, int16_t w, int16_t h,
+               const uint8_t *raw4bpp, int16_t srcW, int16_t srcH);
+// Text with extra letter/word spacing (Reader dyslexia preset).
+// letterExtraPx is added after every character, wordExtraPx
+// after every space. bold thickens the 5x7 glyphs by 1px.
+void textSpaced(int16_t x, int16_t y, const String &s, uint8_t size,
+                int16_t letterExtraPx, int16_t wordExtraPx,
+                bool bold = false);
 // Inverted drawing (white-on-black) for the Reader dark theme.
 // Affects text/rect/line/circle until setInverted(false); callers
 // must reset it before returning so other screens stay normal.

@@ -57,6 +57,14 @@
 // done (the PIN dies with the session). Nothing is sent to the
 // internet and no book content is downloaded or hosted here.
 //
+// Cover pictures: the page can also set a book's cover — an
+// optional picture for the next uploaded book, and per-book
+// choose/preview/remove in the list. The browser centre-crops
+// the chosen image to 180x270, dithers it to 16 greys and POSTs
+// the raw 4bpp bytes to /cover (PIN required, exact-size
+// validated) into /books/.covers/ — see book_cover.h. Deleting
+// a book deletes its cover too.
+//
 // Format note: uploaded .epub files open in the Reader, including
 // the usual DEFLATED (compressed) entries — see reader.h. TXT
 // always opens. PDF opens as extracted text (best-effort; scanned

@@ -149,6 +149,47 @@ void text(int16_t x, int16_t y, const String &s, uint8_t size, bool bold) {
   drawText(x, y, s, size, bold, fgGrey());
 }
 
+void greyImage(int16_t x, int16_t y, int16_t w, int16_t h,
+               const uint8_t *raw4bpp, int16_t srcW, int16_t srcH) {
+  if (!raw4bpp || w <= 0 || h <= 0 || srcW <= 0 || srcH <= 0) return;
+  for (int16_t yy = 0; yy < h; yy++) {
+    int32_t sy = (int32_t)yy * srcH / h;
+    for (int16_t xx = 0; xx < w; xx++) {
+      int32_t sx = (int32_t)xx * srcW / w;
+      uint32_t idx = (uint32_t)sy * srcW + sx;
+      uint8_t packed = raw4bpp[idx / 2];
+      uint8_t grey = (idx & 1) ? (packed & 0x0F) : (packed >> 4);
+      setPixel(x + xx, y + yy, grey);
+    }
+  }
+}
+
+void textSpaced(int16_t x, int16_t y, const String &s, uint8_t size,
+                int16_t letterExtraPx, int16_t wordExtraPx, bool bold) {
+  if (size == 0) size = 1;
+  int16_t cx = x;
+  uint8_t grey = fgGrey();
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '\n') {
+      cx = x;
+      y += 8 * size + 4;
+      continue;
+    }
+    const unsigned char *glyph = &eink_font5x7[(size_t)c * 5];
+    for (int col = 0; col < 5; col++) {
+      uint8_t bits = glyph[col];
+      for (int row = 0; row < 7; row++) {
+        if (!(bits & (1 << row))) continue;
+        fillRectGrey(cx + col * size, y + row * size, size, size, grey);
+        if (bold)
+          fillRectGrey(cx + col * size + 1, y + row * size, size, size, grey);
+      }
+    }
+    cx += 6 * size + letterExtraPx + (c == ' ' ? wordExtraPx : 0);
+  }
+}
+
 void textWhite(int16_t x, int16_t y, const String &s, uint8_t size, bool bold) {
   drawText(x, y, s, size, bold, GREY_WHITE);
 }

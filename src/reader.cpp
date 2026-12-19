@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "book_cover.h"
 #include "config.h"
 #include "inflate.h"
 #include "pdf_text.h"
@@ -118,6 +119,8 @@ std::vector<readerfeat::Highlight> s_highlights;
 std::vector<readerfeat::TocEntry> s_toc;
 String s_epubAuthor;
 bool s_epubHasCover = false;
+String s_epubCoverPath;  // ZIP entry of embedded cover, "" = none
+int s_rulerLine = 0;     // reading-ruler line within the page
 std::vector<readerfeat::NavEntry> s_epubNav;       // NCX/nav entries
 std::vector<String> s_spinePaths;                  // resolved spine paths
 std::vector<int> s_spineCharOffsets;               // parallel to above
@@ -311,8 +314,19 @@ int16_t marginPx() {
 }
 int16_t lineHeightPx() {
   int16_t base = 8 * s_fontSize;
-  return base + (s_settings.readerLineSpacing == 0 ? 1
-                 : s_settings.readerLineSpacing >= 2 ? 10 : 5);
+  int16_t h = base + (s_settings.readerLineSpacing == 0 ? 1
+                      : s_settings.readerLineSpacing >= 2 ? 10 : 5);
+  if (s_settings.readerDyslexiaPreset) h += 4;
+  return h;
+}
+// Dyslexia preset spacing (px): extra after every letter and
+// after every space. The 5x7 bitmap font itself cannot change
+// shape/weight beyond the 1px bold offset Ui already draws.
+int16_t letterExtraPx() {
+  return s_settings.readerDyslexiaPreset ? (int16_t)s_fontSize : 0;
+}
+int16_t wordExtraPx() {
+  return s_settings.readerDyslexiaPreset ? (int16_t)(3 * s_fontSize) : 0;
 }
 String statusLabel(uint8_t st) {
   return st == 2 ? "Finished" : st == 1 ? "Reading" : "Want to Read";
@@ -386,7 +400,11 @@ void repaginate() {
   s_linesPerPage = availH / lineH;
   if (s_linesPerPage < 1) s_linesPerPage = 1;
 
-  int16_t maxChars = (Ui::W - 2 * marginPx()) / Ui::charWidth(size);
+  // Char cell incl. dyslexia letter spacing; word spacing adds
+  // roughly wordExtraPx per ~5 chars, folded in so lines fit.
+  int32_t cell5 = (int32_t)(Ui::charWidth(size) + letterExtraPx()) * 5 +
+                  wordExtraPx();
+  int16_t maxChars = (int16_t)((Ui::W - 2 * marginPx()) * 5 / cell5);
   if (maxChars < 1) maxChars = 1;
   s_maxChars = maxChars;
 
@@ -643,6 +661,48 @@ EntryResult readEntry(File &f, const ZipEntry &e, String &out) {
   return ENTRY_OK;
 }
 
+
+bool inflateAppendToBytes(void *ctx, const uint8_t *buf, size_t len) {
+  auto *out = (std::vector<uint8_t> *)ctx;
+  out->insert(out->end(), buf, buf + len);
+  return true;
+}
+
+// Binary variant of readEntry for embedded cover images.
+EntryResult readEntryBytes(File &f, const ZipEntry &e,
+                           std::vector<uint8_t> &out, uint32_t maxBytes) {
+  if (e.method != 0 && e.method != 8) return ENTRY_UNSUPPORTED;
+  if (e.uncompSize > maxBytes) return ENTRY_ERROR;
+  f.seek(e.localOffset);
+  uint8_t sig[4];
+  if (f.read(sig, 4) != 4) return ENTRY_ERROR;
+  if (!(sig[0] == 'P' && sig[1] == 'K' && sig[2] == 0x03 && sig[3] == 0x04))
+    return ENTRY_ERROR;
+  f.seek(f.position() + 22);
+  uint16_t nameLen = readU16(f);
+  uint16_t extraLen = readU16(f);
+  f.seek(e.localOffset + 30 + nameLen + extraLen);
+  out.clear();
+  out.reserve(e.uncompSize);
+  if (e.method == 0) {
+    uint8_t buf[kChunkSize];
+    uint32_t remaining = e.compSize;
+    while (remaining > 0) {
+      uint32_t want = remaining > kChunkSize ? kChunkSize : remaining;
+      int n = f.read(buf, want);
+      if (n <= 0) return ENTRY_ERROR;
+      out.insert(out.end(), buf, buf + n);
+      remaining -= n;
+    }
+    return ENTRY_OK;
+  }
+  InflateFileSource src{&f, e.compSize};
+  InflateSource source{inflateReadFromFile, &src};
+  InflateSink sink{inflateAppendToBytes, &out};
+  if (!inflateRaw(source, sink, e.uncompSize, maxBytes)) return ENTRY_ERROR;
+  return ENTRY_OK;
+}
+
 // Attribute value: attr="..." — returns "" if absent.
 String xmlAttr(const String &tag, const char *attr) {
   String key = attr;
@@ -811,6 +871,78 @@ String resolveEntryPath(const String &opfDir, const String &href) {
   return out;
 }
 
+
+// ZIP entry path of the EPUB's embedded cover image, "" if none.
+// EPUB3: manifest item with properties="cover-image". EPUB2:
+// <meta name="cover" content="<manifest-id>"/>. Fallback: an
+// image item whose id/href mentions "cover".
+String coverEntryFromOpf(const String &opfXml, const String &opfDir) {
+  String coverId;
+  int pos = 0;
+  while (true) {
+    int it = opfXml.indexOf("<meta ", pos);
+    if (it < 0) break;
+    int gt = opfXml.indexOf('>', it);
+    if (gt < 0) break;
+    String tag = opfXml.substring(it, gt + 1);
+    if (xmlAttr(tag, "name") == "cover") coverId = xmlAttr(tag, "content");
+    pos = gt + 1;
+  }
+  String fallback;
+  pos = 0;
+  while (true) {
+    int it = opfXml.indexOf("<item ", pos);
+    if (it < 0) break;
+    int gt = opfXml.indexOf('>', it);
+    if (gt < 0) break;
+    String tag = opfXml.substring(it, gt + 1);
+    String id = xmlAttr(tag, "id");
+    String href = xmlAttr(tag, "href");
+    String mediaType = xmlAttr(tag, "media-type");
+    String properties = xmlAttr(tag, "properties");
+    if (href.length() > 0) {
+      if (properties.indexOf("cover-image") >= 0 ||
+          (coverId.length() > 0 && id == coverId)) {
+        return resolveEntryPath(opfDir, href);
+      }
+      String lowId = id; lowId.toLowerCase();
+      String lowHref = href; lowHref.toLowerCase();
+      if (fallback.length() == 0 && mediaType.startsWith("image/") &&
+          (lowId.indexOf("cover") >= 0 || lowHref.indexOf("cover") >= 0)) {
+        fallback = resolveEntryPath(opfDir, href);
+      }
+    }
+    pos = gt + 1;
+  }
+  return fallback;
+}
+
+// First list/open of an EPUB: extract + decode its embedded
+// cover into /books/.covers/. No-op if a cover (chosen or
+// cached) exists or a .none marker says don't retry. Failure
+// (PNG, corrupt, oversize) marks none; placeholder remains.
+void maybeExtractEmbeddedCover(const String &bookFilename,
+                               const String &epubPath,
+                               const String &coverEntryPath) {
+  if (coverEntryPath.length() == 0) return;
+  if (coverExists(bookFilename) || coverMarkedNone(bookFilename)) return;
+  File f = SD.open(epubPath, FILE_READ);
+  if (!f) return;
+  std::vector<ZipEntry> entries;
+  bool ok = false;
+  if (parseCentralDirectory(f, entries)) {
+    const ZipEntry *entry = findEntry(entries, coverEntryPath);
+    if (entry) {
+      std::vector<uint8_t> bytes;
+      if (readEntryBytes(f, *entry, bytes, 3u * 1024 * 1024) == ENTRY_OK) {
+        ok = coverSaveFromImage(bookFilename, bytes.data(), bytes.size());
+      }
+    }
+  }
+  f.close();
+  if (!ok) coverMarkNone(bookFilename);
+}
+
 enum EpubResult { EPUB_OK, EPUB_UNSUPPORTED, EPUB_ERROR };
 
 // Load an EPUB into plain text + chapter titles. STORED and DEFLATED
@@ -822,6 +954,7 @@ EpubResult loadEpub(const String &path, String &fullText) {
   s_chapterStartChar.clear();
   s_epubAuthor = "";
   s_epubHasCover = false;
+  s_epubCoverPath = "";
   s_epubNav.clear();
   s_spinePaths.clear();
   s_spineCharOffsets.clear();
@@ -872,14 +1005,13 @@ EpubResult loadEpub(const String &path, String &fullText) {
   int slash = opfPath.lastIndexOf('/');
   if (slash > 0) opfDir = opfPath.substring(0, slash);
 
-  // Dublin Core author + cover metadata (cover image itself is
-  // not decoded — grayscale placeholder in the library).
+  // Dublin Core author + embedded cover entry (decoded/cached
+  // by maybeExtractEmbeddedCover, see book_cover.h).
   s_epubAuthor = xmlElementText(opfXml, "<dc:creator>", "</dc:creator>");
   decodeEntities(s_epubAuthor);
   s_epubAuthor.trim();
-  if (opfXml.indexOf("name=\"cover\"") >= 0 ||
-      opfXml.indexOf("cover-image") >= 0)
-    s_epubHasCover = true;
+  s_epubCoverPath = coverEntryFromOpf(opfXml, opfDir);
+  s_epubHasCover = s_epubCoverPath.length() > 0;
 
   // Manifest: id -> href, all items (spine uses XHTML; TOC uses
   // the NCX/nav item; cover detection uses properties).
@@ -990,12 +1122,12 @@ EpubResult loadEpub(const String &path, String &fullText) {
 }
 
 // Best-effort EPUB metadata for the library: dc:title, dc:creator,
-// and whether a cover image is declared (metadata only — the image
-// is not decoded). Empty title = unparseable, caller uses filename.
+// and the embedded cover entry path ("" = none declared).
+// Empty title = unparseable, caller uses filename.
 String epubMetaFromFile(const String &path, String &authorOut,
-                        bool &hasCoverOut) {
+                        String &coverEntryOut) {
   authorOut = "";
-  hasCoverOut = false;
+  coverEntryOut = "";
   File f = SD.open(path, FILE_READ);
   if (!f) return "";
   std::vector<ZipEntry> entries;
@@ -1040,8 +1172,10 @@ String epubMetaFromFile(const String &path, String &authorOut,
   authorOut = xmlElementText(opfXml, "<dc:creator>", "</dc:creator>");
   decodeEntities(authorOut);
   authorOut.trim();
-  hasCoverOut = opfXml.indexOf("name=\"cover\"") >= 0 ||
-                opfXml.indexOf("cover-image") >= 0;
+  String opfDir = "";
+  int slash = opfPath.lastIndexOf('/');
+  if (slash > 0) opfDir = opfPath.substring(0, slash);
+  coverEntryOut = coverEntryFromOpf(opfXml, opfDir);
   return title;
 }
 
@@ -1495,7 +1629,7 @@ const ReaderBook *findBook(const String &filename) {
 void drawCoverPlaceholder(int16_t x, int16_t y, int16_t w, int16_t h,
                           const ReaderBook &b, bool big) {
   // Grayscale placeholder cover: grey block, initials, title lines.
-  // Embedded EPUB cover images are not decoded (see reader.h).
+  // Used when no chosen/embedded cover image is cached.
   Ui::greyRect(x, y, w, h, b.hasCoverMeta ? 10 : 12);
   Ui::rect(x, y, w, h, false);
   std::string ini = readerfeat::initials(std::string(b.title.c_str()),
@@ -1507,6 +1641,14 @@ void drawCoverPlaceholder(int16_t x, int16_t y, int16_t w, int16_t h,
     if (b.author.length() > 0)
       Ui::textWrapped(x + 8, y + h - 28, w - 16, truncStr(b.author, 28), 1);
   }
+}
+
+// Real cover if cached (chosen picture or embedded EPUB cover),
+// else the initials placeholder.
+void drawCover(int16_t x, int16_t y, int16_t w, int16_t h,
+               const ReaderBook &b, bool big) {
+  if (b.onCard && coverDraw(x, y, w, h, b.filename)) return;
+  drawCoverPlaceholder(x, y, w, h, b, big);
 }
 
 String bookSubLine(const ReaderBook &b) {
@@ -1564,7 +1706,7 @@ void drawLibrary() {
     Ui::text(kMargin, y, "Continue Reading", 2, true);
     y += 28;
     Ui::rect(kMargin, y, Ui::W - 2 * kMargin, 84, false);
-    drawCoverPlaceholder(kMargin + 8, y + 8, 48, 68, *cont, false);
+    drawCover(kMargin + 8, y + 8, 48, 68, *cont, false);
     Ui::text(kMargin + 68, y + 8, truncStr(cont->title, 30), 2, true);
     if (cont->author.length() > 0)
       Ui::text(kMargin + 68, y + 32, truncStr(cont->author, 36), 1);
@@ -1637,7 +1779,7 @@ void drawLibrary() {
       const ReaderBook &b = s_cachedList[idx[pos]];
       int16_t rowY = y + r * rowH;
       Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8, false);
-      drawCoverPlaceholder(kMargin + 6, rowY + 6, 42, 56, b, false);
+      drawCover(kMargin + 6, rowY + 6, 42, 56, b, false);
       Ui::text(kMargin + 58, rowY + 6, truncStr(b.title, 30), 2, true);
       String sub = b.author.length() > 0 ? truncStr(b.author, 24) + "  •  " : "";
       sub += bookSubLine(b);
@@ -1667,7 +1809,7 @@ void drawLibrary() {
       const ReaderBook &b = s_cachedList[idx[pos]];
       int16_t cx = kMargin + (r % 3) * (cardW + 8);
       int16_t cy = y + (r / 3) * cardH;
-      drawCoverPlaceholder(cx, cy, cardW, 150, b, true);
+      drawCover(cx, cy, cardW, 150, b, true);
       Ui::textWrapped(cx, cy + 156, cardW, truncStr(b.title, 36), 1);
       Ui::progressBar(cx, cy + 196, cardW - 28, 7, b.progressPct / 100.0f);
       Ui::text(cx + cardW - 22, cy + 190, "i", 2, true);
@@ -1731,8 +1873,15 @@ void drawReadingPage(bool highlightPick) {
         break;
       }
     }
+    // Reading ruler: grey band + underline on the current line.
+    if (s_settings.readerRuler && !highlightPick && i == s_rulerLine) {
+      Ui::greyRect(margin - 6, ly - 3, Ui::W - 2 * margin + 12,
+                   lineH, s_settings.readerTheme == 2 ? 5 : 12);
+      Ui::hline(margin - 6, ly + lineH - 4, Ui::W - 2 * margin + 12);
+    }
     String line = s_lines[idx];
-    if (s_settings.readerJustify && line.length() > 0) {
+    if (s_settings.readerJustify && !s_settings.readerDyslexiaPreset &&
+        line.length() > 0) {
       bool paraEnd = idx + 1 >= (int)s_lines.size() ||
                      s_lines[idx + 1].length() == 0;
       if (!paraEnd)
@@ -1740,7 +1889,12 @@ void drawReadingPage(bool highlightPick) {
                           std::string(line.c_str()), (size_t)s_maxChars)
                           .c_str());
     }
-    Ui::text(margin, ly, line, s_fontSize);
+    if (s_settings.readerDyslexiaPreset) {
+      Ui::textSpaced(margin, ly, line, s_fontSize, letterExtraPx(),
+                     wordExtraPx(), true);
+    } else {
+      Ui::text(margin, ly, line, s_fontSize);
+    }
   }
 
   int pct = readerPagePct();
@@ -1897,11 +2051,13 @@ void drawAppearance() {
       {"Page turn", s_settings.readerPageAnim == 1 ? "Flash" : "None"},
       {"Reader mode", s_scrollMode ? "Scroll" : "Page"},
       {"Reading goal", String(s_settings.readingGoalMin) + " min/day"},
+      {"Dyslexia-friendly", s_settings.readerDyslexiaPreset ? "On" : "Off"},
+      {"Reading ruler", s_settings.readerRuler ? "On" : "Off"},
       {"Back to page", ">"},
   };
-  int16_t y = Ui::CONTENT_Y + 56;
-  const int16_t rowH = 62;
-  for (int i = 0; i < 9; i++) {
+  int16_t y = Ui::CONTENT_Y + 52;
+  const int16_t rowH = 56;
+  for (int i = 0; i < 11; i++) {
     int16_t rowY = y + i * rowH;
     Ui::text(kMargin, rowY + 10, rows[i].label, 2);
     int16_t vw = rows[i].value.length() * Ui::charWidth(2);
@@ -1909,7 +2065,7 @@ void drawAppearance() {
     Ui::hline(kMargin, rowY + rowH - 12, Ui::W - 2 * kMargin);
     addHit(kMargin, rowY, Ui::W - 2 * kMargin, rowH, HIT_APPEAR_ROW, i);
   }
-  Ui::footerHint("Tap a row to change it. Applies right away.");
+  Ui::footerHint("Dyslexia-friendly: wider spacing, left-aligned, ruler.");
 }
 
 void drawDetail() {
@@ -1920,7 +2076,7 @@ void drawDetail() {
     return;
   }
   int16_t y = Ui::CONTENT_Y + 56;
-  drawCoverPlaceholder(kMargin, y, 150, 210, *b, true);
+  drawCover(kMargin, y, 150, 210, *b, true);
   int16_t tx = kMargin + 166;
   Ui::textWrapped(tx, y, Ui::W - tx - kMargin, b->title, 2);
   y += 76;
@@ -2228,7 +2384,17 @@ int handleAppearanceRow(int row, Settings &settings) {
       s_settings.readingGoalMin = goals[(gi + 1) % 6];
       break;
     }
-    case 8: s_view = RView::Reading; break;
+    case 8:
+      applyReaderDyslexiaPreset(s_settings,
+                                !s_settings.readerDyslexiaPreset);
+      s_rulerLine = 0;
+      repaginateNeeded = true;
+      break;
+    case 9:
+      s_settings.readerRuler = !s_settings.readerRuler;
+      s_rulerLine = 0;
+      break;
+    case 10: s_view = RView::Reading; break;
     default: break;
   }
   syncSettingsOut(settings);
@@ -2589,11 +2755,13 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
         b.onCard = true;
         if (isEpub) {
           String author;
-          bool hasCover = false;
-          String meta = epubMetaFromFile(bookPath(name), author, hasCover);
+          String coverEntry;
+          String meta = epubMetaFromFile(bookPath(name), author, coverEntry);
           b.title = meta.length() > 0 ? meta : stripExtension(name);
           b.author = author;
-          b.hasCoverMeta = hasCover;
+          b.hasCoverMeta = coverEntry.length() > 0;
+          // First listing extracts/caches the embedded cover.
+          maybeExtractEmbeddedCover(name, bookPath(name), coverEntry);
         } else {
           String stem = stripExtension(name);
           int dash = stem.indexOf(" - ");
@@ -2604,6 +2772,7 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
             b.title = stem;
           }
         }
+        b.hasCoverImage = coverExists(name);
         applyMeta(b, mtime);
         onCardNames.push_back(name);
         list.push_back(b);
@@ -2678,6 +2847,7 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   s_searchHits.clear();
   s_searchIdx = -1;
   s_lineOffset = 0;
+  s_rulerLine = 0;
   s_turns = 0;
   s_fullRefreshPending = false;
 
@@ -2697,6 +2867,8 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
     }
     if (s_epubAuthor.length() > 0) s_current.author = s_epubAuthor;
     s_current.hasCoverMeta = s_epubHasCover;
+    maybeExtractEmbeddedCover(book.filename, path, s_epubCoverPath);
+    s_current.hasCoverImage = coverExists(book.filename);
     ok = true;
   } else if (book.isPdf) {
     g_chapterTitles.push_back(book.title);
@@ -3006,6 +3178,47 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
   Ui::refresh(full);
 }
 
+// Page-mode advance/retreat honouring the reading ruler: taps
+// move the ruler line by line first; at the page edge the next
+// tap turns the page and resets the ruler. Without the ruler
+// this is the plain page turn. Returns true if anything moved.
+bool rulerAdvance(bool forward) {
+  if (s_scrollMode) {
+    s_lineOffset += forward ? 2 : -2;
+    clampOffset();
+    notePageTurn();
+    return true;
+  }
+  int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
+  if (s_settings.readerRuler) {
+    int lastLine = s_linesPerPage - 1;
+    int remaining = (int)s_lines.size() - s_lineOffset;
+    if (remaining - 1 < lastLine) lastLine = remaining - 1;
+    if (forward && s_rulerLine < lastLine) {
+      s_rulerLine++;
+      return true;
+    }
+    if (!forward && s_rulerLine > 0) {
+      s_rulerLine--;
+      return true;
+    }
+  }
+  if (forward) {
+    int next = (page + 1) * s_linesPerPage;
+    if (next >= (int)s_lines.size() && s_lineOffset >= maxLineOffset())
+      return false;
+    s_lineOffset = next;
+    s_rulerLine = 0;
+  } else {
+    if (page <= 0) return false;
+    s_lineOffset = (page - 1) * s_linesPerPage;
+    s_rulerLine = s_settings.readerRuler ? s_linesPerPage - 1 : 0;
+  }
+  clampOffset();
+  notePageTurn();
+  return true;
+}
+
 int readerTap(int16_t x, int16_t y, Settings &settings) {
   s_settings = settings;
   const Hit *hit = findHit(x, y);
@@ -3048,35 +3261,21 @@ int readerTap(int16_t x, int16_t y, Settings &settings) {
       return 1;
     }
     if (s_scrollMode) {
-      if (y < Ui::H / 3) s_lineOffset -= 2;
-      else if (y > 2 * Ui::H / 3) s_lineOffset += 2;
+      if (y < Ui::H / 3) rulerAdvance(false);
+      else if (y > 2 * Ui::H / 3) rulerAdvance(true);
       else {
         flushReadingStats();
         s_view = RView::Menu;
         return 1;
       }
-      clampOffset();
-      notePageTurn();
       return 1;
     }
     if (x < Ui::W / 3) {
-      int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-      if (page > 0) {
-        s_lineOffset = (page - 1) * s_linesPerPage;
-        clampOffset();
-        notePageTurn();
-      }
+      rulerAdvance(false);
       return 1;
     }
     if (x > 2 * Ui::W / 3) {
-      int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-      int next = (page + 1) * s_linesPerPage;
-      if (!(next >= (int)s_lines.size() &&
-            s_lineOffset >= maxLineOffset())) {
-        s_lineOffset = next;
-        clampOffset();
-        notePageTurn();
-      }
+      rulerAdvance(true);
       return 1;
     }
     return 1;
@@ -3100,33 +3299,12 @@ bool readerSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2,
   }
   if (!s_open) return false;
   if (s_scrollMode) {
-    if (dy < -kSwipeMinPx) s_lineOffset += 2;
-    else if (dy > kSwipeMinPx) s_lineOffset -= 2;
-    else return false;
-    clampOffset();
-    notePageTurn();
-    return true;
+    if (dy < -kSwipeMinPx) return rulerAdvance(true);
+    if (dy > kSwipeMinPx) return rulerAdvance(false);
+    return false;
   }
-  if (dx < -kSwipeMinPx || dy < -kSwipeMinPx) {
-    int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-    int next = (page + 1) * s_linesPerPage;
-    if (!(next >= (int)s_lines.size() &&
-          s_lineOffset >= maxLineOffset())) {
-      s_lineOffset = next;
-      clampOffset();
-      notePageTurn();
-    }
-    return true;
-  }
-  if (dx > kSwipeMinPx || dy > kSwipeMinPx) {
-    int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-    if (page > 0) {
-      s_lineOffset = (page - 1) * s_linesPerPage;
-      clampOffset();
-      notePageTurn();
-    }
-    return true;
-  }
+  if (dx < -kSwipeMinPx || dy < -kSwipeMinPx) return rulerAdvance(true);
+  if (dx > kSwipeMinPx || dy > kSwipeMinPx) return rulerAdvance(false);
   return false;
 }
 

@@ -238,9 +238,15 @@ allows:
 
 - **Library**: Continue Reading card (progress bar, % + estimated
   minutes left), reading-goal header (minutes today vs goal, pages
-  today, streak days), list view or cover-grid view. Covers are
-  grayscale placeholders with title initials — embedded EPUB cover
-  *metadata* is detected, but cover images are not decoded.
+  today, streak days), list view or cover-grid view with **real
+  covers**: a picture you choose on the Upload page wins; else an
+  EPUB's embedded cover is extracted and decoded on-device
+  (**JPEG only** — PNG covers are not decoded yet) the first time
+  the book is listed/opened and cached in `/books/.covers/`
+  (180x270 raw 4bpp, 16 greys, 24,300 bytes per cover); else a
+  grayscale initials placeholder. PDF first-page covers are not
+  rendered — choose a picture for PDFs. Removing a cover on the
+  upload page keeps the placeholder (no silent re-extraction).
 - **Sort / filter / shelves**: sort by title, recently opened, or
   recently added; filter All / Reading / Finished / Want to Read;
   named shelves (collections) you create and assign books to from
@@ -259,6 +265,16 @@ allows:
   theme (white / light grey / dark inverted), page-turn flash,
   page or endless-scroll mode, reading goal — persisted, applied
   live, also in Reader per-app settings.
+- **Dyslexia-friendly preset** (Aa settings, one tap): wider
+  letter + word spacing, bold glyphs, wide line spacing, wide
+  margins, left-aligned (no justification), and a **reading
+  ruler** — a grey band + underline on the current line; tap
+  right/left (or swipe) moves the ruler line by line, and at the
+  page edge the next tap turns the page. Individual Aa rows stay
+  adjustable after turning it on. Font limit, honestly: the
+  built-in 5x7 bitmap font cannot change shape — the preset
+  widens spacing and thickens glyphs by 1px, it is not a
+  dyslexia-specific typeface.
 - Library metadata, shelves, saved words and daily stats persist
   in `/books/.library.json`; bookmarks/highlights per book in
   `/books/.annotations/` (NVS fallback for both).
@@ -384,7 +400,12 @@ e-ink-firmware/
     pdf_text.h / .cpp        best-effort PDF text extraction
     book_upload.h / .cpp     upload your own books over local WiFi
                              (QR code + session PIN on screen,
-                             drag-and-drop page)
+                             drag-and-drop page, cover pictures)
+    book_cover.h / .cpp      book covers: /books/.covers/*.raw
+                             (180x270 4bpp), embedded EPUB JPEG
+                             decode, chosen-picture storage
+    cover_logic.h            pure cover math (pack/crop/stem,
+                             host-tested)
     ota_update.h / .cpp      Settings -> Software update: manifest
                              check + WiFi OTA install (sha256-verified)
     sleep_photo.h / .cpp     power/off screen: /sleep-photo.raw from
@@ -407,12 +428,12 @@ e-ink-firmware/
 ## Status — what is implemented vs TODO
 
 **Compiles: both envs YES (2026-12-19).** `pio run -e esp32-s3`
-(no epdiy, logic build) succeeds: `firmware.bin` 1,603,936 bytes;
-RAM 17.5% (57,408 / 327,680), Flash 23.9% (1,565,450 / 6,553,600,
+(no epdiy, logic build) succeeds: `firmware.bin` 1,628,528 bytes;
+RAM 18.7% (61,120 / 327,680), Flash 24.2% (1,588,986 / 6,553,600,
 default_16MB partitions). `pio run -e esp32-s3-lite` (the device
 build, espressif32 6.5.0 / Arduino core 2.0.14 + epdiy) also
-succeeds: `firmware.bin` 1,340,448 bytes; RAM 16.3%
-(53,344 / 327,680), Flash 20.4% (1,340,089 / 6,553,600). Two
+succeeds: `firmware.bin` 1,365,968 bytes; RAM 17.4%
+(57,072 / 327,680), Flash 20.8% (1,365,601 / 6,553,600). Two
 device-build fixes were needed: epdiy is pinned to **2.0.0**
 (2.1.3/master need ESP-IDF 5's `driver/i2c_master.h`, absent in
 core 2.0.14), and the lite env compiles project code as
@@ -477,6 +498,12 @@ Implemented:
   (multiple files, sequential, progress per file) or tap to
   choose; list + delete on the web page; server runs only while
   the Upload screen is open, Reader re-scans on exit (no reboot).
+  Real covers (chosen picture per book / for the next upload,
+  preview + remove on the page; embedded EPUB JPEG covers
+  decoded on-device via TJpg_Decoder and cached in
+  `/books/.covers/`; PNG embedded covers not decoded) and a
+  dyslexia-friendly Aa preset + reading ruler (see Reader
+  section above).
   A random 4-digit PIN shown on the Upload screen (new each
   session) must be entered once on the page; upload/list/delete
   without it are refused (403, nothing written/deleted), 10 wrong

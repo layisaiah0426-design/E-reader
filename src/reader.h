@@ -7,10 +7,10 @@
 //   * Continue Reading card (most recent book, progress bar,
 //     % + estimated minutes left), reading-goal header (minutes
 //     today vs goal, pages today, streak days)
-//   * List view or cover-grid view (grayscale cover placeholder
-//     with title initials — embedded EPUB cover *metadata* is
-//     detected, but cover images are not decoded; the panel is
-//     grayscale and there is no image decoder wired yet)
+//   * List view or cover-grid view with real covers: a picture
+//     chosen on the Upload page, else the EPUB's embedded cover
+//     (JPEG decoded on-device, cached in /books/.covers/ — see
+//     book_cover.h), else a grayscale initials placeholder
 //   * Sort by title / recently opened / recently added; filter
 //     All / Reading / Finished / Want to Read; shelves (named,
 //     user-created collections, assign from book details)
@@ -44,7 +44,11 @@
 //     later lookup. No copyrighted dictionary is shipped.
 //   * Appearance (Aa): font size, line spacing, margins,
 //     justification, theme (white / light grey / dark inverted),
-//     page-turn flash on/off, page/scroll mode, reading goal —
+//     page-turn flash on/off, page/scroll mode, reading goal,
+//     dyslexia-friendly preset (wider letter/word spacing, bold
+//     glyphs, wide line spacing/margins, left-aligned) and a
+//     reading ruler (band on the current line; left/right taps
+//     move it line by line, page turn at the page edges) —
 //     persisted in Settings, applied live, also in Reader
 //     per-app settings.
 //   * Footer on every page: page % + time left (+ page x/y).
@@ -58,7 +62,9 @@
 // EPUB: ZIP central directory, container/OPF manifest/spine,
 // STORED + DEFLATED entries (src/inflate.*), chapter XHTML stripped
 // to text, dc:title/dc:creator + cover metadata from the OPF,
-// NCX/nav TOC. Other ZIP methods -> clear on-screen message.
+// NCX/nav TOC; embedded JPEG cover extracted to /books/.covers/
+// on first list/open (PNG covers are not decoded on-device).
+// Other ZIP methods -> clear on-screen message.
 // PDF: best-effort text extraction (src/pdf_text.*), cached in
 // /books/.cache/; scanned/image PDFs and encrypted PDFs show a
 // clear message (no decryption / DRM stripping).
@@ -85,7 +91,8 @@ struct ReaderBook {
   bool isEpub = false;
   bool isPdf = false;
   bool onCard = false;  // false = hosted only, needs download
-  bool hasCoverMeta = false;  // EPUB declares a cover image (not decoded)
+  bool hasCoverMeta = false;  // EPUB declares a cover image
+  bool hasCoverImage = false;  // cached cover in /books/.covers/
   int progressPct = 0;  // 0-100
   int estMinutesLeft = -1;  // -1 = unknown until opened once
   uint8_t status = 0;   // 0 Want to Read, 1 Reading, 2 Finished

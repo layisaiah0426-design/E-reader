@@ -190,8 +190,11 @@ without asking him first.
 - Bottom of the page shows **page % + time left** (in chapter/book).
 - **Apple Books-style library** (added Dec 19, 2026): Continue
   Reading card, reading-goal header (minutes/pages today, streak),
-  list or cover-grid view (grayscale initial placeholders; EPUB
-  cover metadata detected, images not decoded), sort title /
+  list or cover-grid view with real covers (chosen picture on
+  the Upload page > embedded EPUB JPEG cover decoded/cached in
+  /books/.covers/ as 180x270 4bpp > initials placeholder; PNG
+  embedded covers and PDF first pages not decoded/rendered),
+  sort title /
   recently opened / recently added, filter All / Reading /
   Finished / Want to Read, user shelves, per-book status
   (auto-Finished at the end). Metadata in `/books/.library.json`,
@@ -203,7 +206,11 @@ without asking him first.
   small built-in offline dictionary (original definitions) +
   saved-words list, Appearance (Aa: font size, line spacing,
   margins, justification, white/grey/dark theme, page-turn
-  flash, page/scroll, goal), book details, library.
+  flash, page/scroll, goal, dyslexia-friendly preset — wider
+  letter/word spacing, bold 5x7 glyphs, wide line spacing/
+  margins, left-aligned — plus reading ruler moved line-by-line
+  with left/right taps, page turn at page edges), book details,
+  library.
 - Not possible / not faked: book store, audiobooks (no speaker),
   colour covers/highlights, cloud sync, precise text selection
   (whole-paragraph highlights only), full dictionary.

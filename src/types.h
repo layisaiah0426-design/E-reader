@@ -33,7 +33,29 @@ struct Settings {
   bool libraryCoverView = false; // false list, true cover grid
   uint8_t librarySort = 0;       // 0 title, 1 recently opened, 2 recently added
   uint8_t libraryFilter = 0;     // 0 all, 1 reading, 2 finished, 3 want to read
+  bool readerDyslexiaPreset = false;  // wider letter/word spacing + bold
+  bool readerRuler = false;      // reading-ruler band on current line
 };
+
+// One-tap dyslexia-friendly preset (Reader Aa settings). Turning
+// it on sets wide line spacing, wide margins, left-aligned text
+// (no justification) and the reading ruler; letter/word spacing
+// and bold glyphs follow the flag itself in reader.cpp. The
+// individual Aa rows stay adjustable afterwards — changing one
+// does not turn the preset's letter spacing off. Turning the
+// preset off only clears the flag + ruler; spacing/margin values
+// stay where they are for the user to tweak.
+inline void applyReaderDyslexiaPreset(Settings &s, bool on) {
+  s.readerDyslexiaPreset = on;
+  if (on) {
+    s.readerLineSpacing = 2;  // wide
+    s.readerMargin = 2;       // wide
+    s.readerJustify = false;  // left-aligned
+    s.readerRuler = true;
+  } else {
+    s.readerRuler = false;
+  }
+}
 
 // ---------------------------------------------------------------- weather
 struct ForecastDay {

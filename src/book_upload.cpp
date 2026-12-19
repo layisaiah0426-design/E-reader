@@ -25,7 +25,9 @@
 #include <cstring>
 #include <vector>
 
+#include "book_cover.h"
 #include "config.h"
+#include "cover_logic.h"
 #include "store.h"
 #include "ui.h"
 #include "wifi_setup.h"
@@ -210,6 +212,7 @@ bool checkPin(String &err) {
 struct CardBook {
   String name;
   uint32_t size = 0;
+  bool hasCover = false;
 };
 
 // Books currently in /books (same .epub/.txt/.pdf filter as the Reader).
@@ -234,6 +237,7 @@ std::vector<CardBook> listCardBooks() {
       CardBook book;
       book.name = name;
       book.size = size;
+      book.hasCover = coverExists(name);
       books.push_back(book);
     }
   }
@@ -270,6 +274,9 @@ String pageHead(const String &title) {
        "text-align:center;cursor:pointer;margin:1em 0}"
        "#drop.over{border-color:#000;background:#eee}"
        "#queue li{list-style:none;margin:.6em 0}progress{width:100%}"
+       ".coverrow{display:flex;gap:.8em;align-items:flex-start}"
+       "canvas.cover{width:90px;height:135px;border:1px solid #888;"
+       "background:#eee;flex:none}.coverctl{font-size:.9em}"
        "</style></head><body>\n";
   h += "<p class=\"status\">Device: E-ink Display &mdash; LILYGO T5 S3 Pro Lite</p>\n";
   return h;
@@ -289,7 +296,22 @@ String bookListHtml(const String &pinForForms) {
   } else {
     page += "<ul>\n";
     for (const auto &b : books) {
-      page += "<li>" + htmlEscape(b.name) + " (" + formatSize(b.size) + ") ";
+      page += "<li><div class=\"coverrow\">";
+      // Cover preview: JS fetches the raw cover (PIN header) and
+      // paints it; empty grey box = initials placeholder on device.
+      page += "<canvas class=\"cover\" width=\"180\" height=\"270\" "
+              "data-cover-book=\"" + htmlEscape(b.name) + "\"></canvas>";
+      page += "<div>" + htmlEscape(b.name) + " (" + formatSize(b.size) + ")<br>";
+      page += "<span class=\"coverctl\">Cover: " +
+              String(b.hasCover ? "picture set" : "placeholder") + "<br>";
+      page += "<label>Choose cover picture "
+              "<input type=\"file\" accept=\"image/*\" class=\"coverpick\" "
+              "data-book=\"" + htmlEscape(b.name) + "\"></label><br>";
+      if (b.hasCover) {
+        page += "<button type=\"button\" class=\"coverremove\" data-book=\"" +
+                htmlEscape(b.name) + "\">Remove cover</button> ";
+      }
+      page += "<span class=\"status coverstatus\"></span></span><br>";
       page += "<form class=\"del\" method=\"POST\" action=\"/delete\" "
               "data-name=\"" + htmlEscape(b.name) + "\" "
               "onsubmit=\"return confirm('Delete this book from the card?')\">";
@@ -297,7 +319,7 @@ String bookListHtml(const String &pinForForms) {
               htmlEscape(pinForForms) + "\">";
       page += "<input type=\"hidden\" name=\"name\" value=\"" +
               htmlEscape(b.name) + "\">";
-      page += "<button type=\"submit\">Delete</button></form></li>\n";
+      page += "<button type=\"submit\">Delete</button></form></div></div></li>\n";
     }
     page += "</ul>\n";
   }
@@ -350,6 +372,13 @@ String uploadFormAndList(bool includeList, const String &pinForForms,
   page += "<input id=\"picker\" type=\"file\" name=\"book\" "
           "accept=\".epub,.txt,.pdf\" multiple required><br>\n";
   page += "<button type=\"submit\">Upload</button>\n</form>\n";
+  page += "<p><label><b>Optional cover picture</b> for the next "
+          "book you upload: <input id=\"newcover\" type=\"file\" "
+          "accept=\"image/*\"></label><br>"
+          "<span class=\"status\">Any picture works — it is "
+          "centre-cropped to a book cover and shown in grey on "
+          "the device. You can also set/change a cover per book "
+          "in the list below.</span></p>\n";
   page += "<p class=\"status\">EPUB, TXT and PDF all open in the "
           "Reader. PDFs are read as extracted text: scanned / "
           "image-only PDFs have no text to extract.</p>\n";
@@ -368,7 +397,8 @@ queue=document.getElementById('queue'),done=document.getElementById('done'),
 form=document.getElementById('plain'),pinInput=document.getElementById('pin'),
 pinStatus=document.getElementById('pinstatus'),booklist=document.getElementById('booklist'),
 plainPin=document.getElementById('plainpin'),unlock=document.getElementById('unlock'),
-pin=pinInput.value||'',files=[],busy=false;
+pin=pinInput.value||'',files=[],busy=false,
+newCover=document.getElementById('newcover');
 function okName(n){return /\.(epub|txt|pdf)$/i.test(n);}
 function setPin(v){pin=v;plainPin.value=v;}
 function wireDeletes(){
@@ -387,11 +417,113 @@ function wireDeletes(){
     });
   })(forms[i]);
 }
+
+// Cover pictures: browser centre-crops the chosen image to
+// 180x270, converts to 16 greys with Floyd-Steinberg dithering,
+// packs 4bpp (high nibble = left pixel) exactly matching
+// src/cover_logic.h, and POSTs the 24300 raw bytes.
+function imageToCoverRaw(file){
+  return new Promise(function(resolve,reject){
+    var url=URL.createObjectURL(file),img=new Image();
+    img.onload=function(){
+      URL.revokeObjectURL(url);
+      var W=180,H=270,cv=document.createElement('canvas');
+      cv.width=W;cv.height=H;
+      var ctx=cv.getContext('2d');
+      var scale=Math.max(W/img.naturalWidth,H/img.naturalHeight);
+      var dw=img.naturalWidth*scale,dh=img.naturalHeight*scale;
+      ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);
+      ctx.drawImage(img,(W-dw)/2,(H-dh)/2,dw,dh);
+      var px=ctx.getImageData(0,0,W,H).data;
+      var work=new Float32Array(W*H);
+      for(var i=0;i<W*H;i++)
+        work[i]=(299*px[i*4]+587*px[i*4+1]+114*px[i*4+2]+500)/1000;
+      var raw=new Uint8Array(W*H/2);
+      for(var y=0;y<H;y++)for(var x=0;x<W;x++){
+        var idx=y*W+x,old=work[idx];
+        var grey=Math.max(0,Math.min(15,Math.round(old*15/255)));
+        if(idx%2===0)raw[idx/2]=(grey<<4);
+        else raw[idx/2]|=grey;
+        var err=old-grey*255/15;
+        if(x+1<W)work[idx+1]+=err*7/16;
+        if(y+1<H){
+          if(x>0)work[idx+W-1]+=err*3/16;
+          work[idx+W]+=err*5/16;
+          if(x+1<W)work[idx+W+1]+=err/16;
+        }
+      }
+      resolve(raw);
+    };
+    img.onerror=function(){URL.revokeObjectURL(url);reject(new Error('image'));};
+    img.src=url;
+  });
+}
+function postCover(book,file){
+  return imageToCoverRaw(file).then(function(raw){
+    // Multipart (pin + book fields before the file) so the
+    // device can check the PIN before opening any file; the
+    // file part is exactly the 24300 raw cover bytes.
+    var fd=new FormData();
+    fd.append('pin',pin);fd.append('book',book);
+    fd.append('cover',new Blob([raw],{type:'application/octet-stream'}),
+              'cover.raw');
+    return fetch('/cover',{method:'POST',
+      headers:{'X-Upload-Pin':pin},body:fd});
+  }).then(function(r){return r.text().then(function(t){
+    if(!r.ok)throw new Error(t);return t;});});
+}
+function paintCover(canvas){
+  var book=canvas.getAttribute('data-cover-book');
+  fetch('/cover?book='+encodeURIComponent(book),{headers:{'X-Upload-Pin':pin}})
+  .then(function(r){if(!r.ok)throw new Error('none');return r.arrayBuffer();})
+  .then(function(buf){
+    var raw=new Uint8Array(buf);if(raw.length!==24300)return;
+    var ctx=canvas.getContext('2d');
+    var img=ctx.createImageData(180,270);
+    for(var i=0;i<180*270;i++){
+      var packed=raw[Math.floor(i/2)];
+      var grey=(i%2===0)?(packed>>4):(packed&15);
+      var v=grey*255/15;
+      img.data[i*4]=v;img.data[i*4+1]=v;img.data[i*4+2]=v;img.data[i*4+3]=255;
+    }
+    ctx.putImageData(img,0,0);
+  }).catch(function(){});
+}
+function wireCovers(){
+  var canvases=booklist.querySelectorAll('canvas.cover');
+  for(var i=0;i<canvases.length;i++)paintCover(canvases[i]);
+  var picks=booklist.querySelectorAll('input.coverpick');
+  for(var j=0;j<picks.length;j++)(function(input){
+    input.addEventListener('change',function(){
+      if(!input.files.length)return;
+      var st=input.closest('li').querySelector('.coverstatus');
+      st.textContent='setting cover...';
+      postCover(input.getAttribute('data-book'),input.files[0])
+      .then(function(t){st.textContent=t;refreshList();})
+      .catch(function(e){st.textContent='Cover failed: '+e.message;});
+    });
+  })(picks[j]);
+  var removes=booklist.querySelectorAll('button.coverremove');
+  for(var k=0;k<removes.length;k++)(function(btn){
+    btn.addEventListener('click',function(){
+      if(!confirm('Remove this cover picture?'))return;
+      var body=new URLSearchParams();
+      body.append('book',btn.getAttribute('data-book'));
+      fetch('/cover-remove',{method:'POST',
+        headers:{'X-Upload-Pin':pin},body:body})
+      .then(function(r){return r.text().then(function(t){
+        pinStatus.textContent=t;pinStatus.className=r.ok?'ok':'err';
+        refreshList();});})
+      .catch(function(){pinStatus.textContent='Remove failed (connection).';
+        pinStatus.className='err';});
+    });
+  })(removes[k]);
+}
 function refreshList(){
   if(pin.length!==4)return;
   fetch('/list',{headers:{'X-Upload-Pin':pin}})
   .then(function(r){return r.text().then(function(t){
-    if(r.ok){booklist.innerHTML=t;wireDeletes();
+    if(r.ok){booklist.innerHTML=t;wireDeletes();wireCovers();
       pinStatus.textContent='Unlocked.';pinStatus.className='ok';}
     else{pinStatus.textContent=t;pinStatus.className='err';}
   });})
@@ -436,7 +568,23 @@ function next(){
   xhr.upload.onprogress=function(e){if(e.lengthComputable)item.bar.value=Math.round(e.loaded*100/e.total);};
   xhr.onload=function(){
     busy=false;
-    if(xhr.status>=200&&xhr.status<300){item.bar.value=100;item.st.innerHTML='<span class="ok">done</span> '+xhr.responseText;}
+    if(xhr.status>=200&&xhr.status<300){
+      item.bar.value=100;
+      item.st.innerHTML='<span class="ok">done</span> '+xhr.responseText;
+      // Optional cover picture chosen above applies to this
+      // (the next) uploaded book, then clears.
+      if(newCover&&newCover.files.length){
+        var finalName=xhr.responseText.replace(/ \([0-9.]+ [A-Z]+\)$/,'');
+        var coverFile=newCover.files[0];newCover.value='';
+        item.st.innerHTML+=' <span class="status">setting cover...</span>';
+        postCover(finalName,coverFile)
+        .then(function(t){item.st.innerHTML+=' <span class="ok">'+t+'</span>';next();})
+        .catch(function(e){
+          item.st.innerHTML+=' <span class="err">cover failed: '+e.message+'</span>';
+          next();});
+        return;
+      }
+    }
     else{item.st.innerHTML='<span class="err">failed</span> '+xhr.responseText;}
     next();
   };
@@ -449,7 +597,7 @@ drop.addEventListener('click',function(){picker.click();});
 drop.addEventListener('drop',function(e){enqueue(e.dataTransfer.files);});
 picker.addEventListener('change',function(){enqueue(picker.files);picker.value='';});
 form.addEventListener('submit',function(e){e.preventDefault();enqueue(picker.files);});
-wireDeletes();
+wireDeletes();wireCovers();
 })();
 </script>
 )JS";
@@ -643,6 +791,7 @@ void handleDelete() {
   bool ok = false;
   if (g_sdReady && name.length() > 0) {
     ok = SD.remove(String(BOOKS_DIR) + "/" + name);
+    if (ok) coverDeleteFiles(name);
     if (ok && endsWithIgnoreCase(name, ".pdf")) {
       // Drop the extracted-text cache sidecar too (see reader.cpp).
       String stem = name.substring(0, name.length() - 4);
@@ -672,6 +821,168 @@ void handleDelete() {
   server.send(ok ? 200 : 400, "text/html", page);
 }
 
+
+// ---------------------------------------------------------------- covers
+// Cover picture for one book on the card. Book name goes through
+// the same sanitising as upload/delete and must exist in /books,
+// so these endpoints can only touch that book's cover file.
+String coverBookArg() {
+  String name = sanitizeBookFilename(server.arg("book"));
+  if (name.length() == 0 || !g_sdReady) return "";
+  if (!SD.exists(String(BOOKS_DIR) + "/" + name)) return "";
+  return name;
+}
+
+// GET /cover?book=<name> — raw 180x270 4bpp cover bytes for the
+// page preview. PIN required. 404 = placeholder on the device.
+void handleCoverGet() {
+  String err;
+  if (!checkPin(err)) {
+    server.send(403, "text/plain", err);
+    return;
+  }
+  String name = coverBookArg();
+  if (name.length() == 0 || !coverExists(name)) {
+    server.send(404, "text/plain", "No cover picture for that book.");
+    return;
+  }
+  File f = SD.open(coverPathForBook(name), FILE_READ);
+  if (!f) {
+    server.send(404, "text/plain", "No cover picture for that book.");
+    return;
+  }
+  String raw;
+  raw.reserve(coverfeat::kCoverBytes);
+  uint8_t buf[1024];
+  while (f.available()) {
+    int n = f.read(buf, sizeof(buf));
+    if (n <= 0) break;
+    raw.concat(buf, (unsigned int)n);
+  }
+  f.close();
+  server.send(200, "application/octet-stream", raw);
+}
+
+// POST /cover — multipart from the page JS: pin + book fields,
+// then the cover file part holding exactly
+// coverfeat::kCoverBytes raw bytes. (Multipart, not a raw body:
+// Arduino core 2.0.14's WebServer has no raw handler.) Streamed
+// to a temp file, size-validated, then renamed over the book's
+// cover. Wrong PIN writes nothing.
+File g_coverFile;
+bool g_coverOpen = false;
+bool g_coverRejected = false;
+bool g_coverPinBad = false;
+String g_coverBook;
+String g_coverError;
+uint32_t g_coverBytes = 0;
+const char kCoverUploadTmp[] = "/books/.covers/.upload-cover.tmp";
+
+void closeCoverUpload(bool removeTmp) {
+  if (g_coverOpen) {
+    g_coverFile.close();
+    g_coverOpen = false;
+  }
+  if (removeTmp && g_sdReady) SD.remove(kCoverUploadTmp);
+}
+
+void handleCoverFile() {
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    g_coverRejected = false;
+    g_coverPinBad = false;
+    g_coverError = "";
+    g_coverBytes = 0;
+    g_coverBook = coverBookArg();
+    String pinErr;
+    if (!checkPin(pinErr)) {
+      g_coverRejected = true;
+      g_coverPinBad = true;
+      g_coverError = pinErr;
+    } else if (g_coverBook.length() == 0) {
+      g_coverRejected = true;
+      g_coverError = "That book is not on the card.";
+    } else {
+      SD.mkdir(BOOKS_DIR);
+      SD.mkdir("/books/.covers");
+      SD.remove(kCoverUploadTmp);
+      g_coverFile = SD.open(kCoverUploadTmp, FILE_WRITE);
+      g_coverOpen = (bool)g_coverFile;
+      if (!g_coverOpen) {
+        g_coverRejected = true;
+        g_coverError = "Could not open the SD card for writing.";
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (g_coverRejected || !g_coverOpen) return;
+    g_coverBytes += upload.currentSize;
+    if (g_coverBytes > coverfeat::kCoverBytes) {
+      g_coverRejected = true;
+      g_coverError = "Cover picture data is the wrong size.";
+      closeCoverUpload(true);
+      return;
+    }
+    if (g_coverFile.write(upload.buf, upload.currentSize) !=
+        upload.currentSize) {
+      g_coverRejected = true;
+      g_coverError = "SD card write failed (card full?).";
+      closeCoverUpload(true);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (g_coverOpen) {
+      g_coverFile.close();
+      g_coverOpen = false;
+    }
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    g_coverRejected = true;
+    g_coverError = "Cover upload was interrupted.";
+    closeCoverUpload(true);
+  }
+}
+
+void handleCoverDone() {
+  bool ok = false;
+  if (!g_coverRejected &&
+      coverfeat::validCoverSize(g_coverBytes) &&
+      g_coverBook.length() > 0) {
+    String path = coverPathForBook(g_coverBook);
+    SD.remove(path);
+    ok = SD.rename(kCoverUploadTmp, path);
+    if (ok) SD.remove(coverNonePathForBook(g_coverBook));
+  }
+  if (!ok) {
+    closeCoverUpload(true);
+    if (g_coverError.length() == 0)
+      g_coverError = "Cover picture data is the wrong size.";
+  }
+  if (ok) {
+    g_changed = true;
+    g_lastResult = "Cover set: " + g_coverBook;
+    Serial.print("[book-upload] cover set ");
+    Serial.println(g_coverBook);
+  }
+  server.send(ok ? 200 : (g_coverPinBad ? 403 : 400), "text/plain",
+              ok ? "Cover set for " + g_coverBook : g_coverError);
+}
+
+// POST /cover-remove (book=<name>) — back to the placeholder;
+// embedded EPUB covers are not re-extracted after removal.
+void handleCoverRemove() {
+  String err;
+  if (!checkPin(err)) {
+    server.send(403, "text/plain", err);
+    return;
+  }
+  String name = coverBookArg();
+  if (name.length() == 0 || !coverRemove(name)) {
+    server.send(400, "text/plain", "That book is not on the card.");
+    return;
+  }
+  g_changed = true;
+  g_lastResult = "Cover removed: " + name;
+  server.send(200, "text/plain", "Cover removed for " + name);
+}
+
 void handleNotFound() {
   // Captive-portal friendly (AP mode): unknown paths go to the page.
   server.sendHeader("Location", "/");
@@ -686,6 +997,9 @@ void registerRoutes() {
   server.on("/list", HTTP_GET, handleList);
   server.on("/upload", HTTP_POST, handleUploadDone, handleUploadFile);
   server.on("/delete", HTTP_POST, handleDelete);
+  server.on("/cover", HTTP_GET, handleCoverGet);
+  server.on("/cover", HTTP_POST, handleCoverDone, handleCoverFile);
+  server.on("/cover-remove", HTTP_POST, handleCoverRemove);
   server.onNotFound(handleNotFound);
   g_routesRegistered = true;
 }
