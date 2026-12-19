@@ -55,6 +55,17 @@ without asking him first.
   and comes back the next day, it is still on the book — e-ink holds
   the image with no power.
 - Tap / Power wakes from the photo.
+- Photo file (added Dec 19, 2026): `/sleep-photo.raw` on the TF
+  card — raw 540x960 4bpp (259,200 bytes, high nibble = left
+  pixel, 0 = black, 15 = white), Floyd-Steinberg dithered to the
+  16 grey levels by `tools/make_sleep_photo.py` from the original
+  snow photo, written to `data/sleep-photo.raw` for copying to
+  the card root. Deliberately **not embedded** in the firmware
+  (no 259 KB generated header, personal photo stays out of the
+  repo, swappable without reflashing). Missing/wrong-size file
+  or no card = drawn placeholder (grey hills + sun) with copy
+  instructions, still with time/date. `data/sleep-photo.raw` is
+  gitignored.
 
 ## Buttons
 
@@ -82,6 +93,38 @@ without asking him first.
 - General **Settings app** + **per-app settings** inside each app.
 - Lots of easy custom options: font size, backlight, refresh, reading
   mode, timer presets, home order — all just taps, no code.
+- **Software update** row (added Dec 19, 2026) shows the installed
+  version and opens the OTA screen — see Software updates below.
+
+## Software updates (OTA)
+
+- Added Dec 19, 2026. **Settings -> Software update**: shows the
+  installed `FIRMWARE_VERSION` (`src/config.h`, 1.0.0), tap
+  **Check for updates** fetches `HOSTED_BASE_URL/firmware/version.json`
+  (`{"version","url","notes","sha256"?}`; `url` may be relative
+  to the hosted base). Newer version = shown with notes + an
+  **Install update** button; nothing downloads without that tap.
+- Install streams the `.bin` over WiFi into the **inactive OTA
+  app slot** (ESP32 `Update` library) with on-screen progress,
+  verifies **sha256 via mbedtls** when the manifest provides it
+  (before the slot is marked bootable), then reboots. The
+  running firmware is never overwritten: bad/truncated/
+  wrong-type/checksum-mismatch downloads abort with a clear
+  error and the old firmware keeps booting — never bricked by a
+  bad download. First byte must be the ESP32 image magic (0xE9).
+- Partitions: `default_16MB.csv` already provides otadata + two
+  6.25 MB OTA slots, so no custom table. **First OTA-capable
+  flash must be by USB cable**; WiFi updates work after that.
+  `.bin` must fit one 6.25 MB slot (current build ~1.6 MB).
+- Honest limits: HTTPS certificates are not pinned/verified
+  (Arduino HTTPClient default, same as hosted JSON), so sha256
+  proves the `.bin` matches the manifest, not the publisher —
+  the hosted page is trusted infrastructure. Until
+  `HOSTED_BASE_URL` is real (still the example.com placeholder),
+  the check screen says so. Newer Arduino cores no longer export
+  `mbedtls/sha256.h` to sketches, so `src/ota_update.cpp` falls
+  back to a small FIPS 180-4 implementation there; the device
+  build (core 2.0.14) uses mbedtls.
 
 ## Morning Digest
 

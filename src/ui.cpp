@@ -100,6 +100,8 @@ void drawLineGrey(int16_t x1, int16_t y1, int16_t x2, int16_t y2,
 
 void begin() { ensureFb(); }
 
+uint8_t *framebuffer() { return ensureFb() ? g_fb : nullptr; }
+
 int16_t charWidth(uint8_t size) {
   return 6 * (size == 0 ? 1 : size);
 }

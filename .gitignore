@@ -11,8 +11,10 @@ dist/
 *.o
 *.a
 # Personal photo for the sleep screen — add locally, do not commit
-# unless you mean to publish it.
+# unless you mean to publish it. (.raw = processed 540x960 4bpp
+# file for the SD card; regenerate with tools/make_sleep_photo.py.)
 data/sleep-photo.jpg
+data/sleep-photo.raw
 # Secrets — WiFi passwords go in config.h locally only, or in the
 # hotspot setup; never commit real passwords.
 src/secrets.h

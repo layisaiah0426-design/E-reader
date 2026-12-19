@@ -34,6 +34,16 @@
  *    on the TF card. Upload screen shows a QR code of the upload
  *    URL to scan; page supports drag-and-drop. PDF books open as
  *    extracted text. Server runs only while that screen is open.
+ *    A random 4-digit PIN shown on that screen must be entered on
+ *    the web page before upload/list/delete work.
+ *  - Software update (Settings): checks HOSTED_BASE_URL +
+ *    /firmware/version.json, downloads + installs a newer .bin
+ *    over WiFi into the inactive OTA slot (checksum-verified when
+ *    the manifest carries sha256), reboots on success. First
+ *    OTA-capable flash is by cable. See src/ota_update.h.
+ *  - Sleep photo: /sleep-photo.raw on the TF card (raw 540x960
+ *    4bpp, tools/make_sleep_photo.py), full-bleed + time/date;
+ *    drawn placeholder + instructions if the file is absent.
  */
 
 #include <Arduino.h>
@@ -57,6 +67,8 @@
 #include "../src/games_b.h"
 #include "../src/reader.h"
 #include "../src/book_upload.h"
+#include "../src/ota_update.h"
+#include "../src/sleep_photo.h"
 #include "../src/wifi_setup.h"
 
 using namespace eink;
@@ -88,6 +100,7 @@ enum class Screen {
   SETTINGS,
   UPDATE_PICKER,
   CONTROL_CENTER,
+  SOFTWARE_UPDATE,  // Settings -> Software update (OTA)
   SLEEP_PHOTO,
 };
 
@@ -393,14 +406,10 @@ void drawUpdatePicker() {
 void drawSleepPhoto() {
   // Off / picture frame: Isaiah + Shelby snow photo, full-bleed
   // 540x960, 16 grey, with time/date on top. Tap / Power wakes.
-  // The photo file is data/sleep-photo.jpg — add it locally, it is
-  // not in this repo. TODO: load from SD card and draw it.
-  Ui::clear();
-  Ui::textCentered(0, 24, Ui::W, currentTimeStr, 3, true);
-  Ui::textCentered(0, 60, Ui::W, todayKey, 2);
-  Ui::textCentered(0, Ui::H - 60, Ui::W, "tap to wake", 1);
-  Serial.println("drawSleepPhoto: TODO — load sleep-photo.jpg from SD");
-  Ui::refresh(true);
+  // The photo is /sleep-photo.raw on the TF card (raw 4bpp, made
+  // by tools/make_sleep_photo.py); missing file = drawn
+  // placeholder with instructions. See src/sleep_photo.h.
+  sleepPhotoDraw(currentTimeStr, todayKey);
 }
 
 void drawActiveGame() {
@@ -530,6 +539,7 @@ void drawScreen(Screen s) {
     case Screen::SETTINGS: settingsDraw(settings, currentTimeStr, batteryPercent, wifi); break;
     case Screen::UPDATE_PICKER: drawUpdatePicker(); break;
     case Screen::CONTROL_CENTER: controlCenterDraw(wifi, WiFi.SSID(), batteryPercent, settings); break;
+    case Screen::SOFTWARE_UPDATE: otaDraw(currentTimeStr, batteryPercent, wifi); break;
     case Screen::SLEEP_PHOTO: drawSleepPhoto(); break;
   }
 }
@@ -653,6 +663,7 @@ void onTouch(int16_t x, int16_t y) {
       // Back: leave a game (saving it) or a book, else Home.
       if (currentScreen == Screen::GAME) { saveActiveGame(); drawScreen(Screen::GAMES_PICKER); return; }
       if (currentScreen == Screen::BOOK_UPLOAD) { closeBookUploadToReader(); return; }
+      if (currentScreen == Screen::SOFTWARE_UPDATE) { drawScreen(Screen::SETTINGS); return; }
       if (currentScreen == Screen::AMBIENT) { ambientReset(); drawScreen(Screen::FLASHCARDS); return; }
       if (currentScreen == Screen::READER && readerBack()) { drawScreen(Screen::READER); return; }
       goHome();
@@ -660,6 +671,8 @@ void onTouch(int16_t x, int16_t y) {
       goHome();
     } else if (currentScreen == Screen::BOOK_UPLOAD) {
       drawScreen(Screen::BOOK_UPLOAD);  // Refresh would strand the server; stay
+    } else if (currentScreen == Screen::SOFTWARE_UPDATE) {
+      drawScreen(Screen::SOFTWARE_UPDATE);  // stay; check is on-screen
     } else {
       drawScreen(Screen::UPDATE_PICKER);
     }
@@ -788,6 +801,8 @@ void onTouch(int16_t x, int16_t y) {
       int action = settingsTap(x, y, settings);
       if (action == 2) {
         openBookUpload();  // Upload books row
+      } else if (action == 3) {
+        drawScreen(Screen::SOFTWARE_UPDATE);  // Software update row
       } else if (action == 1) {
         settings = Store::loadSettings();
         backlightOn = settings.backlightOn;
@@ -838,6 +853,12 @@ void onTouch(int16_t x, int16_t y) {
           drawScreen(Screen::CONTROL_CENTER);
         }
       }
+      break;
+    }
+    case Screen::SOFTWARE_UPDATE: {
+      int action = otaTap(x, y);  // check/install block; success reboots
+      if (action == 2) drawScreen(Screen::SETTINGS);
+      else if (action == 1) drawScreen(Screen::SOFTWARE_UPDATE);
       break;
     }
     default:

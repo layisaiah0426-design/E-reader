@@ -115,6 +115,27 @@ static const char UPLOAD_AP_PASS[] = "";  // open AP for upload
 static const char HOSTED_BASE_URL[] = "https://example.com/eink";  // TODO: set real URL
 static const char HOSTED_DATA_PATH[] = "/data.json";
 
+// ---------------------------------------------------------------- firmware / OTA
+// Bump on every release. Settings -> Software update compares this
+// against HOSTED_BASE_URL + FIRMWARE_MANIFEST_PATH, a JSON file:
+//   {"version":"1.0.1","url":"https://.../firmware.bin",
+//    "notes":"what changed","sha256":"<hex of the .bin, optional>"}
+// "url" may be relative to HOSTED_BASE_URL. See src/ota_update.h.
+static const char FIRMWARE_VERSION[] = "1.0.0";
+static const char FIRMWARE_MANIFEST_PATH[] = "/firmware/version.json";
+
+// ---------------------------------------------------------------- sleep photo
+// Power button = this photo full-bleed + time/date (no auto
+// timeout). The photo is a raw 540x960 4bpp framebuffer file
+// (259200 bytes, high nibble = left pixel, 0 = black, 15 = white)
+// on the TF card root -- NOT embedded in the firmware, so it can be
+// swapped without reflashing and the personal photo never has to
+// be committed. Generate it with tools/make_sleep_photo.py and
+// copy data/sleep-photo.raw to the card as /sleep-photo.raw.
+// Missing/wrong-size file = drawn placeholder + instructions.
+static const char SLEEP_PHOTO_PATH[] = "/sleep-photo.raw";
+static const uint32_t SLEEP_PHOTO_BYTES = 540UL * 960UL / 2UL;  // 259200
+
 // ---------------------------------------------------------------- battery
 static const uint8_t BATTERY_WARN_PERCENT = 20;  // warn at 20%
 

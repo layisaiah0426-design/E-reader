@@ -418,7 +418,12 @@ FsrsResult fsrsReview(const Flashcard &card, FsrsRating rating,
       break;
     }
   }
-  if (!counted) s_daily.push_back(DayCount{todayKey, 1});
+  if (!counted) {
+    DayCount dc;
+    dc.dateKey = todayKey;
+    dc.count = 1;
+    s_daily.push_back(dc);
+  }
 
   saveAll();
 

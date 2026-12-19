@@ -158,7 +158,7 @@ void pushFrame(const uint8_t *portraitFb, bool full) {
   if (full) g_partialsSinceFull = 0;
 
 #if EINK_USE_EPDIY
-  static EpdHighlevelState hl;
+  static EpdiyHighlevelState hl;
   static bool hlInit = false;
   if (!hlInit) {
     hl = epd_hl_init(EPD_BUILTIN_WAVEFORM);

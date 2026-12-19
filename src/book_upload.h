@@ -20,7 +20,14 @@
 //   upload URL (http://<device-IP>/ or http://192.168.4.1/) — scan
 //   it with the phone camera to open the page — with the URL and
 //   short instructions as text too. If QR generation ever fails,
-//   the screen falls back to the big text URL.
+//   the screen falls back to the big text URL. The screen also
+//   shows a random 4-digit PIN, new every session: the web page
+//   asks for it once, keeps it in page JS, and sends it with every
+//   upload / delete / list request (X-Upload-Pin header; a pin form
+//   field for the no-JS forms). The QR code only opens the locked
+//   page — no book names, uploads or deletes without the PIN.
+//   Wrong PIN = clear 403 error, no file written or deleted;
+//   10 wrong tries pause PIN checks for 30 s.
 //
 // The web page has a drag-and-drop zone (tap = file picker on a
 // phone): drop/choose several .epub/.txt/.pdf files (your own
@@ -42,10 +49,13 @@
 // backlight.
 //
 // Security note: while the Upload screen is open, anyone on the
-// same WiFi (or in range of the open EINK-UPLOAD AP) could open the
-// page and upload/delete a book. That is the standard ESP32 local
-// upload pattern; exit the screen when done. Nothing is sent to
-// the internet and no book content is downloaded or hosted here.
+// same WiFi (or in range of the open EINK-UPLOAD AP) can open the
+// page, but upload/list/delete need the session PIN shown only on
+// the device screen. It is a 4-digit PIN over plain local HTTP —
+// a shoulder-surfing / casual-neighbour guard, not real security
+// against someone sniffing the network; exit the screen when
+// done (the PIN dies with the session). Nothing is sent to the
+// internet and no book content is downloaded or hosted here.
 //
 // Format note: uploaded .epub files open in the Reader, including
 // the usual DEFLATED (compressed) entries — see reader.h. TXT
@@ -77,6 +87,7 @@ bool bookUploadActive();   // Upload screen session in progress
 bool bookUploadSdReady();  // SD card present at begin()
 bool bookUploadUsingAp();  // true = EINK-UPLOAD AP, false = home WiFi
 String bookUploadUrl();    // "http://192.168.x.x/" or "" if not serving
+String bookUploadPin();    // session PIN shown on screen, "" if inactive
 
 // Draw the Upload screen (status bar, instructions, QR code of the
 // upload URL + URL as text, last upload result, Exit button)

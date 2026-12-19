@@ -50,7 +50,9 @@ String captureCurrentText();
 void settingsDraw(Settings &s, const String &timeStr,
                   uint8_t batteryPct, bool wifiConnected);
 // Returns 0 = nothing, 1 = a setting changed (and was saved),
-// 2 = "Upload books" row tapped (caller opens the upload screen).
+// 2 = "Upload books" row tapped (caller opens the upload screen),
+// 3 = "Software update" row tapped (caller opens src/ota_update.*;
+// the row value shows the installed FIRMWARE_VERSION).
 int settingsTap(int16_t x, int16_t y, Settings &s);
 
 // Per-app settings: draws only the settings relevant to one app.

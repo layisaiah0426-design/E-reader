@@ -1,8 +1,12 @@
 // book_upload.cpp — Upload your own EPUB/TXT/PDF files over local WiFi.
 // The Upload screen shows a QR code of the upload URL (scan with
-// the phone camera) plus the URL as text; the web page supports
-// drag-and-drop (multiple files, sequential, with progress) and
-// a plain form fallback.
+// the phone camera) plus the URL as text and a random 4-digit PIN
+// (new every session); the web page asks for that PIN once, keeps
+// it in page JS, and sends it (X-Upload-Pin header, or a pin form
+// field) with every upload / delete / list request. Wrong PIN =
+// clear 403 error and nothing is written or deleted. The page
+// supports drag-and-drop (multiple files, sequential, with
+// progress) and a plain form fallback.
 // See book_upload.h for behaviour, security and EPUB notes.
 //
 // All device-screen drawing goes through Ui:: — no display.* /
@@ -16,6 +20,7 @@
 #include <SD.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_random.h>
 #include "qr_code.h"  // vendored ricmoo/QRCode (MIT, see header)
 #include <cstring>
 #include <vector>
@@ -50,6 +55,9 @@ bool g_sdReady = false;
 bool g_routesRegistered = false;
 bool g_changed = false;       // upload/delete since last loop() report
 int g_uploadedCount = 0;      // this session
+String g_pin;                 // random 4-digit PIN, new each session
+int g_pinFailCount = 0;       // wrong-PIN attempts (rate limit)
+uint32_t g_pinLockUntilMs = 0;  // PIN checks locked until this millis()
 String g_lastResult;          // e.g. "Added: book.txt (12 KB)"
 String g_error;               // begin() failure shown on screen
 
@@ -57,6 +65,7 @@ String g_error;               // begin() failure shown on screen
 File g_uploadFile;
 bool g_uploadOpen = false;
 bool g_uploadRejected = false;
+bool g_uploadPinBad = false;  // rejected for PIN: answer 403
 String g_uploadName;          // sanitised final filename
 String g_uploadError;
 uint32_t g_uploadBytes = 0;
@@ -149,6 +158,55 @@ String formatSize(uint32_t bytes) {
   return String(bytes / (1024.0f * 1024.0f), 1) + " MB";
 }
 
+// ---------------------------------------------------------------- PIN
+// The PIN is shown only on the device screen. The web page sends it
+// as the X-Upload-Pin header (JS) or a "pin" form field (plain
+// form / delete buttons / ?pin= list). For multipart uploads the
+// pin field must come BEFORE the file field: WebServer parses
+// parts in order, so server.arg("pin") is already set when
+// UPLOAD_FILE_START fires and a wrong PIN never opens a file.
+String suppliedPin() {
+  if (server.hasHeader("X-Upload-Pin")) return server.header("X-Upload-Pin");
+  return server.arg("pin");
+}
+
+// Constant-time compare against the session PIN (both 4 chars).
+bool pinMatches(const String &supplied) {
+  if (g_pin.length() != 4 || supplied.length() != 4) return false;
+  uint8_t diff = 0;
+  for (int i = 0; i < 4; i++) diff |= (uint8_t)(supplied[i] ^ g_pin[i]);
+  return diff == 0;
+}
+
+// True if this request may upload/delete/list. On false, err says
+// why (wrong PIN, or rate-limit lockout after 10 wrong tries:
+// PIN checks pause for 30 s, then work again — the PIN itself does
+// not change, so Isaiah just waits and retypes it).
+bool checkPin(String &err) {
+  uint32_t now = millis();
+  if (g_pinLockUntilMs != 0 && (int32_t)(now - g_pinLockUntilMs) < 0) {
+    err = "Too many wrong PINs. Wait " +
+          String((g_pinLockUntilMs - now + 999) / 1000) +
+          " seconds, then enter the PIN shown on the device.";
+    return false;
+  }
+  if (pinMatches(suppliedPin())) {
+    g_pinFailCount = 0;
+    return true;
+  }
+  if (++g_pinFailCount >= 10) {
+    g_pinFailCount = 0;
+    g_pinLockUntilMs = now + 30000;
+    err = "Too many wrong PINs. Wait 30 seconds, then enter the "
+          "PIN shown on the device.";
+  } else {
+    err = "Wrong PIN. Enter the 4-digit PIN shown on the device's "
+          "Upload books screen.";
+  }
+  Serial.println("[book-upload] PIN rejected");
+  return false;
+}
+
 struct CardBook {
   String name;
   uint32_t size = 0;
@@ -172,7 +230,12 @@ std::vector<CardBook> listCardBooks() {
                    endsWithIgnoreCase(name, ".pdf"));
     uint32_t size = isBook ? (uint32_t)entry.size() : 0;
     entry.close();
-    if (isBook) books.push_back({name, size});
+    if (isBook) {
+      CardBook book;
+      book.name = name;
+      book.size = size;
+      books.push_back(book);
+    }
   }
   dir.close();
   // Simple sort by name (book counts are small).
@@ -199,6 +262,7 @@ String pageHead(const String &title) {
   h += "<style>body{font-family:sans-serif;max-width:520px;margin:1em auto;"
        "padding:0 1em;line-height:1.4}button{padding:.7em 1.5em;font-size:1em}"
        "input[type=file]{margin:.5em 0}.status{color:#555;font-size:.9em}"
+       "#pin{font-size:1.6em;letter-spacing:.4em;width:5em;text-align:center}"
        ".err{color:#b00;font-weight:bold}.ok{color:#070;font-weight:bold}"
        "li{margin:.4em 0}form.del{display:inline}form.del button{padding:.2em .7em;"
        "font-size:.9em}"
@@ -211,8 +275,58 @@ String pageHead(const String &title) {
   return h;
 }
 
-String uploadFormAndList() {
+// Books-on-card list fragment. Served inside the full page (after
+// a correct ?pin=) and on its own from GET /list (PIN header), so
+// the JS page can refresh it without reloading or re-typing the
+// PIN. pinForForms fills the delete forms' hidden pin field for
+// the no-JS path; JS sends the header instead.
+String bookListHtml(const String &pinForForms) {
+  std::vector<CardBook> books = listCardBooks();
   String page;
+  page += "<h2>Books on the card (" + String((int)books.size()) + ")</h2>\n";
+  if (books.empty()) {
+    page += "<p><i>No books yet.</i></p>\n";
+  } else {
+    page += "<ul>\n";
+    for (const auto &b : books) {
+      page += "<li>" + htmlEscape(b.name) + " (" + formatSize(b.size) + ") ";
+      page += "<form class=\"del\" method=\"POST\" action=\"/delete\" "
+              "data-name=\"" + htmlEscape(b.name) + "\" "
+              "onsubmit=\"return confirm('Delete this book from the card?')\">";
+      page += "<input type=\"hidden\" name=\"pin\" value=\"" +
+              htmlEscape(pinForForms) + "\">";
+      page += "<input type=\"hidden\" name=\"name\" value=\"" +
+              htmlEscape(b.name) + "\">";
+      page += "<button type=\"submit\">Delete</button></form></li>\n";
+    }
+    page += "</ul>\n";
+  }
+  return page;
+}
+
+// The upload page. includeList=false is the locked shell anyone on
+// the WiFi sees first: upload controls + PIN entry, but no book
+// names. Entering the PIN (JS: kept in a page variable, sent as
+// the X-Upload-Pin header; no-JS: GET /?pin=....) unlocks the
+// list, uploads and deletes for this session.
+String uploadFormAndList(bool includeList, const String &pinForForms,
+                         const String &pinError) {
+  String page;
+  page += "<h2>Enter the PIN</h2>\n";
+  page += "<p>The device's Upload books screen shows a 4-digit "
+          "PIN (new every time). Type it here once — uploads, the "
+          "book list and deletes all need it.</p>\n";
+  if (pinError.length() > 0)
+    page += "<p class=\"err\">" + htmlEscape(pinError) + "</p>\n";
+  page += "<form id=\"unlock\" method=\"GET\" action=\"/\">\n";
+  page += "<input id=\"pin\" name=\"pin\" inputmode=\"numeric\" "
+          "pattern=\"[0-9]*\" maxlength=\"4\" autocomplete=\"off\" "
+          "value=\"" + htmlEscape(pinForForms) + "\" "
+          "placeholder=\"PIN\"> ";
+  page += "<button type=\"submit\">Unlock</button> ";
+  page += "<span id=\"pinstatus\" class=\"status\">" +
+          String(includeList ? "Unlocked." : "") + "</span>\n</form>\n";
+
   page += "<h2>Upload books</h2>\n";
   page += "<p>Drop your own <b>.epub</b>, <b>.txt</b> or <b>.pdf</b> "
           "files below, or tap to choose them. Several files at once "
@@ -222,29 +336,82 @@ String uploadFormAndList() {
           "name that already exists is kept as <code>name-1</code>, "
           "<code>name-2</code>, etc.</p>\n";
   // Drag-and-drop zone + picker (JS). The plain form under it is
-  // the no-JS fallback (one file at a time).
+  // the no-JS fallback (one file at a time); its pin field must
+  // come before the file field (see checkPin).
   page += "<div id=\"drop\">Drop book files here<br>"
           "<span class=\"status\">or tap to choose (.epub / .txt / .pdf)"
           "</span></div>\n";
   page += "<ul id=\"queue\"></ul>\n";
-  page += "<p id=\"done\" class=\"ok\" hidden>All done. "
-          "<button type=\"button\" onclick=\"location.reload()\">"
-          "Reload list</button></p>\n";
+  page += "<p id=\"done\" class=\"ok\" hidden>All done.</p>\n";
   page += "<form id=\"plain\" method=\"POST\" action=\"/upload\" "
           "enctype=\"multipart/form-data\">\n";
+  page += "<input type=\"hidden\" name=\"pin\" id=\"plainpin\" value=\"" +
+          htmlEscape(pinForForms) + "\">\n";
   page += "<input id=\"picker\" type=\"file\" name=\"book\" "
           "accept=\".epub,.txt,.pdf\" multiple required><br>\n";
   page += "<button type=\"submit\">Upload</button>\n</form>\n";
   page += "<p class=\"status\">EPUB, TXT and PDF all open in the "
           "Reader. PDFs are read as extracted text: scanned / "
           "image-only PDFs have no text to extract.</p>\n";
+  page += "<div id=\"booklist\">\n";
+  if (includeList) {
+    page += bookListHtml(pinForForms);
+  } else {
+    page += "<h2>Books on the card</h2>\n"
+            "<p><i>Enter the PIN above to see them.</i></p>\n";
+  }
+  page += "</div>\n";
   page += R"JS(<script>
 (function(){
 var drop=document.getElementById('drop'),picker=document.getElementById('picker'),
 queue=document.getElementById('queue'),done=document.getElementById('done'),
-form=document.getElementById('plain'),files=[],busy=false;
+form=document.getElementById('plain'),pinInput=document.getElementById('pin'),
+pinStatus=document.getElementById('pinstatus'),booklist=document.getElementById('booklist'),
+plainPin=document.getElementById('plainpin'),unlock=document.getElementById('unlock'),
+pin=pinInput.value||'',files=[],busy=false;
 function okName(n){return /\.(epub|txt|pdf)$/i.test(n);}
+function setPin(v){pin=v;plainPin.value=v;}
+function wireDeletes(){
+  var forms=booklist.querySelectorAll('form.del');
+  for(var i=0;i<forms.length;i++)(function(f){
+    f.removeAttribute('onsubmit');
+    f.addEventListener('submit',function(e){
+      e.preventDefault();
+      if(!confirm('Delete this book from the card?'))return;
+      var body=new URLSearchParams();body.append('name',f.getAttribute('data-name'));
+      fetch('/delete',{method:'POST',headers:{'X-Upload-Pin':pin,'X-Upload-Ajax':'1'},body:body})
+      .then(function(r){return r.text().then(function(t){
+        pinStatus.textContent=r.ok?t:('Delete failed: '+t);
+        pinStatus.className=r.ok?'ok':'err';refreshList();});})
+      .catch(function(){pinStatus.textContent='Delete failed (connection).';pinStatus.className='err';});
+    });
+  })(forms[i]);
+}
+function refreshList(){
+  if(pin.length!==4)return;
+  fetch('/list',{headers:{'X-Upload-Pin':pin}})
+  .then(function(r){return r.text().then(function(t){
+    if(r.ok){booklist.innerHTML=t;wireDeletes();
+      pinStatus.textContent='Unlocked.';pinStatus.className='ok';}
+    else{pinStatus.textContent=t;pinStatus.className='err';}
+  });})
+  .catch(function(){pinStatus.textContent='Could not reach the device.';pinStatus.className='err';});
+}
+pinInput.addEventListener('input',function(){
+  setPin(pinInput.value.replace(/[^0-9]/g,''));
+  if(pin.length===4)refreshList();
+  else{pinStatus.textContent='';pinStatus.className='status';}
+});
+unlock.addEventListener('submit',function(e){
+  e.preventDefault();setPin(pinInput.value.replace(/[^0-9]/g,''));
+  if(pin.length===4)refreshList();
+  else{pinStatus.textContent='Enter the 4-digit PIN from the device screen.';pinStatus.className='err';}
+});
 function enqueue(list){
+  if(pin.length!==4){
+    pinStatus.textContent='Enter the 4-digit PIN from the device screen first.';
+    pinStatus.className='err';pinInput.focus();return;
+  }
   for(var i=0;i<list.length;i++){
     var f=list[i],li=document.createElement('li');
     if(!okName(f.name)){li.innerHTML='<span class="err">Skipped (only .epub/.txt/.pdf): </span>';li.appendChild(document.createTextNode(f.name));queue.appendChild(li);continue;}
@@ -259,12 +426,13 @@ function enqueue(list){
 function next(){
   if(busy)return;
   var item=files.shift();
-  if(!item){done.hidden=false;return;}
+  if(!item){done.hidden=false;refreshList();return;}
   busy=true;item.st.textContent='uploading...';
-  var fd=new FormData();fd.append('book',item.file,item.file.name);
+  var fd=new FormData();fd.append('pin',pin);fd.append('book',item.file,item.file.name);
   var xhr=new XMLHttpRequest();
   xhr.open('POST','/upload');
   xhr.setRequestHeader('X-Upload-Ajax','1');
+  xhr.setRequestHeader('X-Upload-Pin',pin);
   xhr.upload.onprogress=function(e){if(e.lengthComputable)item.bar.value=Math.round(e.loaded*100/e.total);};
   xhr.onload=function(){
     busy=false;
@@ -281,26 +449,11 @@ drop.addEventListener('click',function(){picker.click();});
 drop.addEventListener('drop',function(e){enqueue(e.dataTransfer.files);});
 picker.addEventListener('change',function(){enqueue(picker.files);picker.value='';});
 form.addEventListener('submit',function(e){e.preventDefault();enqueue(picker.files);});
+wireDeletes();
 })();
 </script>
 )JS";
 
-  std::vector<CardBook> books = listCardBooks();
-  page += "<h2>Books on the card (" + String((int)books.size()) + ")</h2>\n";
-  if (books.empty()) {
-    page += "<p><i>No books yet.</i></p>\n";
-  } else {
-    page += "<ul>\n";
-    for (const auto &b : books) {
-      page += "<li>" + htmlEscape(b.name) + " (" + formatSize(b.size) + ") ";
-      page += "<form class=\"del\" method=\"POST\" action=\"/delete\" "
-              "onsubmit=\"return confirm('Delete this book from the card?')\">";
-      page += "<input type=\"hidden\" name=\"name\" value=\"" +
-              htmlEscape(b.name) + "\">";
-      page += "<button type=\"submit\">Delete</button></form></li>\n";
-    }
-    page += "</ul>\n";
-  }
   page += "<p class=\"status\">This page only works while the Upload "
           "screen is open on the device. Exit that screen when done.</p>\n";
   page += "</body></html>\n";
@@ -310,8 +463,30 @@ form.addEventListener('submit',function(e){e.preventDefault();enqueue(picker.fil
 void handleRoot() {
   String page = pageHead("E-ink Display — Upload Books");
   page += "<h1>Upload Books</h1>\n";
-  page += uploadFormAndList();
-  server.send(200, "text/html", page);
+  if (!server.hasArg("pin")) {
+    // Locked shell: no book names until the PIN is entered.
+    page += uploadFormAndList(false, "", "");
+    server.send(200, "text/html", page);
+    return;
+  }
+  String err;
+  if (checkPin(err)) {
+    page += uploadFormAndList(true, suppliedPin(), "");
+    server.send(200, "text/html", page);
+  } else {
+    page += uploadFormAndList(false, "", err);
+    server.send(403, "text/html", page);
+  }
+}
+
+// GET /list — book list fragment, PIN required (header or ?pin=).
+void handleList() {
+  String err;
+  if (!checkPin(err)) {
+    server.send(403, "text/plain", err);
+    return;
+  }
+  server.send(200, "text/html", bookListHtml(""));
 }
 
 void closeUploadFile(bool removeTmp) {
@@ -329,10 +504,18 @@ void handleUploadFile() {
   HTTPUpload &upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     g_uploadRejected = false;
+    g_uploadPinBad = false;
     g_uploadError = "";
     g_uploadBytes = 0;
     g_uploadName = sanitizeBookFilename(upload.filename);
-    if (!g_sdReady) {
+    String pinErr;
+    if (!checkPin(pinErr)) {
+      // Wrong/missing PIN: no temp file is opened, chunks are
+      // discarded, and handleUploadDone answers 403.
+      g_uploadRejected = true;
+      g_uploadPinBad = true;
+      g_uploadError = pinErr;
+    } else if (!g_sdReady) {
       g_uploadRejected = true;
       g_uploadError = "No SD card in the device.";
     } else if (g_uploadName.length() == 0) {
@@ -424,18 +607,35 @@ void handleUploadDone() {
     Serial.print("[book-upload] failed: ");
     Serial.println(g_uploadError);
   }
+  int status = ok ? 200 : (g_uploadPinBad ? 403 : 400);
   if (server.hasHeader("X-Upload-Ajax")) {
     // Drag-and-drop queue: short status, no full page.
-    server.send(ok ? 200 : 400, "text/plain",
+    server.send(status, "text/plain",
                 ok ? finalName + " (" + formatSize(g_uploadBytes) + ")"
                    : g_uploadError);
     return;
   }
-  page += uploadFormAndList();
-  server.send(ok ? 200 : 400, "text/html", page);
+  page += uploadFormAndList(!g_uploadPinBad,
+                            g_uploadPinBad ? "" : suppliedPin(),
+                            g_uploadPinBad ? g_uploadError : "");
+  server.send(status, "text/html", page);
 }
 
 void handleDelete() {
+  String pinErr;
+  if (!checkPin(pinErr)) {
+    // Wrong/missing PIN: nothing is deleted.
+    if (server.hasHeader("X-Upload-Ajax")) {
+      server.send(403, "text/plain", pinErr);
+      return;
+    }
+    String page = pageHead("Delete — E-ink Display");
+    page += "<h1>Delete failed</h1>\n";
+    page += "<p class=\"err\">" + htmlEscape(pinErr) + "</p>\n";
+    page += uploadFormAndList(false, "", pinErr);
+    server.send(403, "text/html", page);
+    return;
+  }
   // Same sanitising as upload: basename only, .epub/.txt/.pdf only, so
   // this can only ever remove a book inside /books.
   String name = sanitizeBookFilename(server.arg("name"));
@@ -462,7 +662,13 @@ void handleDelete() {
     page += "<p class=\"err\">That book could not be deleted "
             "(already gone?).</p>\n";
   }
-  page += uploadFormAndList();
+  if (server.hasHeader("X-Upload-Ajax")) {
+    server.send(ok ? 200 : 400, "text/plain",
+                ok ? "Deleted: " + name
+                   : "That book could not be deleted (already gone?).");
+    return;
+  }
+  page += uploadFormAndList(true, suppliedPin(), "");
   server.send(ok ? 200 : 400, "text/html", page);
 }
 
@@ -474,9 +680,10 @@ void handleNotFound() {
 
 void registerRoutes() {
   if (g_routesRegistered) return;
-  static const char *kHeaders[] = {"X-Upload-Ajax"};
-  server.collectHeaders(kHeaders, 1);
+  static const char *kHeaders[] = {"X-Upload-Ajax", "X-Upload-Pin"};
+  server.collectHeaders(kHeaders, 2);
   server.on("/", HTTP_GET, handleRoot);
+  server.on("/list", HTTP_GET, handleList);
   server.on("/upload", HTTP_POST, handleUploadDone, handleUploadFile);
   server.on("/delete", HTTP_POST, handleDelete);
   server.onNotFound(handleNotFound);
@@ -515,6 +722,14 @@ bool bookUploadBegin() {
   g_uploadedCount = 0;
   g_lastResult = "";
   g_error = "";
+  // New random 4-digit PIN every session (shown on the Upload
+  // screen; the web page must present it for upload/list/delete).
+  char pinBuf[5];
+  snprintf(pinBuf, sizeof(pinBuf), "%04u",
+           (unsigned)(esp_random() % 10000));
+  g_pin = pinBuf;
+  g_pinFailCount = 0;
+  g_pinLockUntilMs = 0;
 
   // Card first: no SD, no server — the screen says so plainly.
   // refreshSd() also picks up a card inserted after boot.
@@ -566,12 +781,14 @@ void bookUploadStop() {
   g_active = false;
   g_serving = false;
   g_usingAp = false;
+  g_pin = "";
   Serial.println("[book-upload] stopped");
 }
 
 bool bookUploadActive() { return g_active; }
 bool bookUploadSdReady() { return g_sdReady; }
 bool bookUploadUsingAp() { return g_usingAp; }
+String bookUploadPin() { return g_active ? g_pin : String(""); }
 
 String bookUploadUrl() {
   if (!g_serving) return "";
@@ -658,7 +875,7 @@ void bookUploadDraw(const String &timeStr, uint8_t batteryPct) {
     // Step 2: scan the QR (URL also shown as text underneath).
     Ui::textCentered(0, y, Ui::W, "2. Scan with your phone camera:", 2);
     y += 34;
-    int16_t qrRoom = exitY() - y - 150;  // URL + step 3 + result below
+    int16_t qrRoom = exitY() - y - 212;  // URL + PIN + step 4 + result
     int16_t qrSize = drawQrCode(bookUploadUrl(), y,
                                 qrRoom < 400 ? qrRoom : 400);
     if (qrSize > 0) {
@@ -669,8 +886,12 @@ void bookUploadDraw(const String &timeStr, uint8_t batteryPct) {
     }
     Ui::textCentered(0, y, Ui::W, bookUploadUrl(), qrSize > 0 ? 2 : 3, true);
     y += qrSize > 0 ? 34 : 52;
+    Ui::textCentered(0, y, Ui::W, "3. Enter this PIN on the page:", 2);
+    y += 32;
+    Ui::textCentered(0, y, Ui::W, g_pin, 4, true);
+    y += 46;
     Ui::textCentered(0, y, Ui::W,
-                     "3. Drop or choose your .epub / .txt / .pdf files", 1);
+                     "4. Drop or choose your .epub / .txt / .pdf files", 1);
     y += 24;
   }
 

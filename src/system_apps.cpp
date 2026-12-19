@@ -123,6 +123,7 @@ enum SettingRow : uint8_t {
   ROW_LIBRARY_SORT,
   ROW_LIBRARY_FILTER,
   ROW_UPLOAD_BOOKS,  // action row (not a setting): opens book upload
+  ROW_SOFTWARE_UPDATE,  // action row: opens OTA update screen
   ROW_COUNT
 };
 
@@ -154,6 +155,7 @@ String settingRowLabel(uint8_t row) {
     case ROW_LIBRARY_SORT: return "Library sort";
     case ROW_LIBRARY_FILTER: return "Library filter";
     case ROW_UPLOAD_BOOKS: return "Upload books";
+    case ROW_SOFTWARE_UPDATE: return "Software update";
     default: return "";
   }
 }
@@ -183,6 +185,7 @@ String settingRowValue(uint8_t row, const Settings &s) {
     case ROW_LIBRARY_SORT: return librarySortLabel(s.librarySort);
     case ROW_LIBRARY_FILTER: return libraryFilterLabel(s.libraryFilter);
     case ROW_UPLOAD_BOOKS: return "Open >";
+    case ROW_SOFTWARE_UPDATE: return String(FIRMWARE_VERSION) + " >";
     default: return "";
   }
 }
@@ -273,7 +276,8 @@ bool applySettingRow(uint8_t row, Settings &s) {
       s.libraryFilter = (uint8_t)((s.libraryFilter + 1) % 4);
       return true;
     case ROW_UPLOAD_BOOKS:
-      return false;  // action row: settingsTap reports it as 2
+    case ROW_SOFTWARE_UPDATE:
+      return false;  // action rows: settingsTap reports 2 / 3
     default:
       return false;
   }
@@ -633,9 +637,9 @@ void settingsDraw(Settings &s, const String &timeStr,
   // General Settings fit: the nine Reader appearance/library
   // rows are intentionally skipped here -- they live in per-app
   // Reader settings (font size, reader mode and Upload books
-  // stay below). All ROW_COUNT (22) rows at 54px from y=92 would
-  // end at 1280, past the footer (~894) and nav bar (916); these
-  // 13 rows end at 794, clear of the footer, at full tap height.
+  // stay below). All ROW_COUNT (23) rows at 54px from y=92 would
+  // end past the footer (~894) and nav bar (916); these
+  // 14 rows end at 848, clear of the footer, at full tap height.
   // g_settingsRows is still sized [ROW_COUNT], so the guard
   // below stays correct however many rows are listed here.
   static const uint8_t generalRows[] = {
@@ -643,7 +647,7 @@ void settingsDraw(Settings &s, const String &timeStr,
       ROW_BACKLIGHT_BRIGHTNESS, ROW_BATTERY_WARN, ROW_MORNING_FETCH,
       ROW_NEWS_SUMMARY, ROW_FLASHCARD_MODE, ROW_FLASHCARD_GOAL,
       ROW_AMBIENT_DECK, ROW_CALENDAR_VIEW, ROW_TIMER_FLASH,
-      ROW_UPLOAD_BOOKS,
+      ROW_UPLOAD_BOOKS, ROW_SOFTWARE_UPDATE,
   };
   int16_t y = CONTENT_Y + 56;
   const int16_t rowH = 54;
@@ -665,6 +669,7 @@ int settingsTap(int16_t x, int16_t y, Settings &s) {
     const RowRect &r = g_settingsRows[i];
     if (!inRect(x, y, r.x, r.y, r.w, r.h)) continue;
     if (r.row == ROW_UPLOAD_BOOKS) return 2;  // caller opens upload
+    if (r.row == ROW_SOFTWARE_UPDATE) return 3;  // caller opens OTA
     if (!applySettingRow(r.row, s)) return 0;
     Store::saveSettings(s);
     return 1;

@@ -28,6 +28,13 @@ static const uint16_t CONTENT_H    = H - STATUS_BAR_H - NAV_BAR_H;
 
 // Primitives -------------------------------------------------------------
 void begin();                       // allocate the framebuffer
+// Direct access to the portrait 4bpp framebuffer (W*H/2 bytes,
+// high nibble = left pixel, 0 = black, 15 = white), or nullptr if
+// allocation failed. For full-screen images that already are in
+// framebuffer layout (the sleep photo, src/sleep_photo.*): stream
+// the file straight in, overlay text with the primitives above,
+// then refresh(true). Callers must not free or resize it.
+uint8_t *framebuffer();
 void clear();                       // clear the panel (no refresh yet)
 void refresh(bool full = false);    // push the framebuffer; full = full refresh
 void text(int16_t x, int16_t y, const String &s, uint8_t size = 2, bool bold = false);

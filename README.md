@@ -5,7 +5,9 @@ device. The app layer is implemented — Calendar, Digest, News,
 Homework, Flashcards, Habits, Weather, Capture, Settings, Control
 Center, Spotify remote, all 9 games, Reader (TXT + EPUB incl. deflated
 entries + PDF text extraction),
-upload-your-own-books over local WiFi, and hotspot WiFi setup.
+upload-your-own-books over local WiFi (PIN-protected),
+hotspot WiFi setup, over-the-air software updates, and the
+sleep-photo picture frame.
 
 **Hardware bring-up (2026-12-19):** the Lite shares the Pro
 schematic (TPS65185 + PCA9535 + BQ25896/BQ27220 + GT911 + PCF8563,
@@ -16,9 +18,9 @@ display refresh now goes through **epdiy** (`epd_board_v7`) in
 `src/hw.*`, with real framebuffer rendering in `src/ui.*`, GT911
 touch, PCA9535 function button, BQ27220 battery, PCF8563 clock,
 board-pin SD, and BL_EN backlight PWM. The device build is the
-`esp32-s3-lite` PlatformIO env (see Flashing). It has **not yet
-been compiled against epdiy or tested on hardware** — the first
-device build needs internet to fetch the pinned platform + epdiy.
+`esp32-s3-lite` PlatformIO env (see Flashing); it **compiles
+against epdiy 2.0.0** (2026-12-19, see Status) but has **not yet
+been tested on hardware**.
 See `docs/DESIGN.md` for the full locked design, and the Status
 section at the bottom of this file.
 
@@ -78,15 +80,25 @@ first build downloads the platform + epdiy, so it needs internet).
 work — flashing it leaves the screen blank. Hold **BOOT** at
 power-on for the display test pattern (orientation/grey/touch).
 
+Partitions: both envs use `default_16MB.csv`, which already has
+two 6.25 MB OTA app slots (app0/app1) + otadata — that is what
+makes WiFi software updates possible. The **first OTA-capable
+firmware must be flashed by USB cable**; after that, updates can
+come over WiFi (Settings -> Software update, below).
+
 ### Arduino IDE
 
 1. Install the ESP32 board package (Espressif).
 2. Select board **ESP32S3 Dev Module**, USB CDC On Boot: Enabled.
-3. Install libraries: `ArduinoJson` and epdiy
+3. Partition scheme: one with **two OTA app slots** matching
+   `default_16MB.csv` (app0/app1 6.25 MB each). A single-app
+   scheme such as "16M Flash (3M APP/9.9MB FATFS)" breaks OTA
+   updates — PlatformIO is the supported route.
+4. Install libraries: `ArduinoJson` and epdiy
    (https://github.com/vroland/epdiy), and define `EINK_USE_EPDIY=1`.
    Use Arduino-ESP32 core **2.0.14** (official Pro/Lite repo version).
    The basic T5 board's v2.0.5–v2.0.15 rule is for that other board.
-4. Open `e-ink-display/e-ink-display.ino`, set your WiFi in
+5. Open `e-ink-display/e-ink-display.ino`, set your WiFi in
    `src/config.h` (or use hotspot setup), and upload over USB-C.
 
 ### Download mode (if upload fails)
@@ -102,7 +114,11 @@ click Upload.
    setup page, enter your home WiFi (and Rexburg apartment WiFi).
 3. The device saves both networks, restarts, connects, and fetches the
    hosted JSON.
-4. Add your own books: Reader -> **Upload books** (below), copy
+4. Sleep photo: copy `data/sleep-photo.raw` to the **root of the
+   TF card** as `/sleep-photo.raw` (see `data/README.md`). Without
+   it the power-button screen shows a drawn placeholder with
+   instructions instead of the photo.
+5. Add your own books: Reader -> **Upload books** (below), copy
    .epub/.txt/.pdf files into `/books` on the TF card, or send a book file
    to the assistant — it will be hosted and the device downloads it to
    the SD card on the next Refresh.
@@ -122,8 +138,14 @@ page itself:
    no known WiFi is available, the device makes its own WiFi,
    **EINK-UPLOAD**: join that on your phone first, then scan the
    QR code (it opens `http://192.168.4.1/`; the page may also pop
-   up by itself).
-4. **Drop your own .epub / .txt / .pdf files onto the page**, or
+   up by itself). The screen also shows a **random 4-digit PIN**
+   (new every time you open Upload books).
+4. **Type that PIN on the web page** (once — the page keeps it and
+   sends it with every upload, list refresh and delete). Until
+   then the page shows no book names and uploads/deletes are
+   refused with a clear "Wrong PIN" error; nothing is written or
+   deleted. 10 wrong tries pause PIN checks for 30 seconds.
+5. **Drop your own .epub / .txt / .pdf files onto the page**, or
    tap to choose them — several at once is fine, they upload one
    after another with a progress bar each (a plain form remains
    for browsers without JavaScript). Other file types are
@@ -131,13 +153,18 @@ page itself:
    that already exists is kept as `name-1`, `name-2`, etc. instead
    of overwriting. The page shows success/failure per file, lists
    the books on the card, and can delete them.
-5. Tap **Exit** on the device (or the Home circle). The upload page
+6. Tap **Exit** on the device (or the Home circle). The upload page
    stops, and the Reader re-scans `/books` — new books are in the
    list, no reboot needed.
 
 Notes: the upload page only runs while the Upload screen is open;
 while it is open, anyone on the same WiFi (or in range of the open
-EINK-UPLOAD hotspot) could open it, so exit when done. Copying
+EINK-UPLOAD hotspot) can open the page, but upload/list/delete
+need the PIN shown only on the device screen (the QR code just
+opens the locked page). It is a 4-digit PIN over plain local
+HTTP — a casual-neighbour guard, not protection against network
+sniffing — so still exit when done; the PIN dies with the
+session. Copying
 files directly onto the TF card in `/books` also works. EPUB
 (including the usual compressed/deflated entries), TXT and PDF all
 open in the Reader. PDF support is best-effort **text extraction**
@@ -147,6 +174,62 @@ text PDFs read like a TXT book, with the extracted text cached in
 have no text to extract and show a clear message instead of blank
 pages; PDFs with custom-encoded fonts may extract garbled text;
 encrypted / password-protected PDFs are refused (no decryption).
+
+## Software update (OTA)
+
+**Settings -> Software update** shows the installed version
+(`FIRMWARE_VERSION` in `src/config.h`, currently 1.0.0). Tap
+**Check for updates**: the device fetches
+`HOSTED_BASE_URL/firmware/version.json`, a small manifest the
+host publishes next to `data.json`:
+
+```json
+{
+  "version": "1.0.1",
+  "url": "/firmware/firmware-1.0.1.bin",
+  "notes": "What changed in this release.",
+  "sha256": "<hex sha256 of the .bin file>"
+}
+```
+
+`url` may be absolute or relative to `HOSTED_BASE_URL`;
+`sha256` is optional but strongly recommended. If the manifest
+version is newer, the screen shows it with the notes and an
+**Install update** button — nothing downloads without that tap.
+Install streams the `.bin` over WiFi into the inactive OTA app
+slot with progress on screen, verifies the sha256 (when given)
+before finishing, then reboots into the new firmware. Books,
+settings and saves are untouched.
+
+Never-brick rules: the running firmware is never overwritten —
+the new slot only becomes bootable after a complete, valid
+write. A bad download (wrong file type, truncated, checksum
+mismatch, WiFi drop) aborts with a clear on-screen error and the
+device keeps running the old firmware. Honest limits: HTTPS
+certificates are not pinned/verified (same as the hosted-JSON
+fetch), so the sha256 proves the `.bin` matches the manifest,
+not who published it — only point `HOSTED_BASE_URL` at a host
+you trust. The `.bin` must fit one 6.25 MB OTA slot (current
+build ~1.6 MB). Publishing an update = build
+`pio run -e esp32-s3-lite`, upload `.pio/build/esp32-s3-lite/firmware.bin`
+plus a `version.json` with its sha256 (`sha256sum firmware.bin`)
+to the hosted page, and bump `FIRMWARE_VERSION` in the source
+before building. Until `HOSTED_BASE_URL` is set to the real
+hosted page (it is still the `example.com` placeholder), the
+check screen says so plainly.
+
+## Sleep photo (power button)
+
+Power = Isaiah + Shelby snow photo full-bleed (540x960, 16 grey,
+Floyd-Steinberg dithered) + time/date, as a picture frame. No
+auto timeout — only the power button goes there; tap or the Home
+circle wakes to Home. The photo is **not embedded in the
+firmware**: it is `/sleep-photo.raw` on the TF card (raw 4bpp,
+259,200 bytes), generated by `tools/make_sleep_photo.py` into
+`data/sleep-photo.raw` for copying to the card root. That keeps
+the personal photo out of the repo and lets it be swapped
+without reflashing. Missing/wrong-size file (or no card) = a
+drawn placeholder with copy instructions, still with time/date.
 
 ## Reader — Apple Books-style library
 
@@ -300,31 +383,49 @@ e-ink-firmware/
                              streak/offline dictionary (host-tested)
     pdf_text.h / .cpp        best-effort PDF text extraction
     book_upload.h / .cpp     upload your own books over local WiFi
-                             (QR code on screen, drag-and-drop page)
+                             (QR code + session PIN on screen,
+                             drag-and-drop page)
+    ota_update.h / .cpp      Settings -> Software update: manifest
+                             check + WiFi OTA install (sha256-verified)
+    sleep_photo.h / .cpp     power/off screen: /sleep-photo.raw from
+                             SD full-bleed + time/date, placeholder
+                             fallback
     qr_code.h / .c           vendored QR encoder (ricmoo, MIT)
     wifi_setup.h / .cpp      hotspot setup web page (first boot)
   docs/
     DESIGN.md                full locked design list
+  tools/
+    make_sleep_photo.py      photo -> data/sleep-photo.raw (540x960
+                             4bpp, 16-grey FS dither) for the SD card
   data/
-    sleep-photo.jpg          (add later) Isaiah + Shelby snow photo,
-                             540x960, 16-grey, for the off / picture-frame
-                             screen — NOT included in this repo
+    README.md                how the sleep photo file works
+    sleep-photo.raw          processed Isaiah + Shelby snow photo —
+                             copy to TF card root; gitignored, NOT
+                             committed (personal photo)
 ```
 
 ## Status — what is implemented vs TODO
 
-**Compiles: default env YES; device env not yet.** `pio run`
-(esp32-s3, no epdiy) succeeds 2026-12-19 after the hardware
-bring-up: `firmware.bin` 1,578,352 bytes; RAM 17.4%
-(56,944 / 327,680), Flash 23.5% (1,540,902 / 6,553,600,
-default_16MB partitions). The epdiy branch of `src/hw.cpp` was
-syntax-checked against a stub header (only the epd_* symbols are
-undefined at link). The real device build,
-`pio run -e esp32-s3-lite`, still needs its first run on a machine
-with internet: it downloads espressif32 6.5.0 (Arduino core
-2.0.14) + epdiy from GitHub. Until that build + a flash + the
-BOOT-held test pattern pass on the real Lite, this is **not
-verified install-ready**.
+**Compiles: both envs YES (2026-12-19).** `pio run -e esp32-s3`
+(no epdiy, logic build) succeeds: `firmware.bin` 1,603,936 bytes;
+RAM 17.5% (57,408 / 327,680), Flash 23.9% (1,565,450 / 6,553,600,
+default_16MB partitions). `pio run -e esp32-s3-lite` (the device
+build, espressif32 6.5.0 / Arduino core 2.0.14 + epdiy) also
+succeeds: `firmware.bin` 1,340,448 bytes; RAM 16.3%
+(53,344 / 327,680), Flash 20.4% (1,340,089 / 6,553,600). Two
+device-build fixes were needed: epdiy is pinned to **2.0.0**
+(2.1.3/master need ESP-IDF 5's `driver/i2c_master.h`, absent in
+core 2.0.14), and the lite env compiles project code as
+gnu++17 (core 2.0.14 defaults to gnu++11, which rejects the app
+code's aggregate initialisation). Honest caveat: in the build
+environment used, PlatformIO's own git clone of epdiy (with its
+KiCad submodules) timed out, so the successful lite build used
+the identical epdiy 2.0.0 tag shallow-cloned locally and
+symlinked in; `platformio.ini` keeps the normal
+`epdiy=https://github.com/vroland/epdiy.git#2.0.0` dependency,
+which should install cleanly on a normal connection. Still
+**not verified install-ready** until flashed and the BOOT-held
+test pattern + touch pass on the real Lite.
 
 Implemented:
 
@@ -376,6 +477,10 @@ Implemented:
   (multiple files, sequential, progress per file) or tap to
   choose; list + delete on the web page; server runs only while
   the Upload screen is open, Reader re-scans on exit (no reboot).
+  A random 4-digit PIN shown on the Upload screen (new each
+  session) must be entered once on the page; upload/list/delete
+  without it are refused (403, nothing written/deleted), 10 wrong
+  tries pause PIN checks for 30 s.
   PDF books open as extracted text (cached in `/books/.cache/`),
   paginated like TXT/EPUB; scanned PDFs show a clear no-text
   message, encrypted PDFs are refused. Apple-Books-style library:
@@ -394,15 +499,27 @@ Implemented:
   Solitaire (Klondike), Minesweeper, 2048, Blackjack, Trail West
   (mini Oregon Trail), Pixel Pet (Tamagotchi), Poker (Texas Hold'em)
 - Power sleep: power button sleeps to the photo + time/date screen,
-  no auto timeout
+  no auto timeout. Photo = `/sleep-photo.raw` on the TF card
+  (540x960 4bpp, 16-grey FS dither, made by
+  `tools/make_sleep_photo.py` into `data/sleep-photo.raw`),
+  full-bleed with time/date overlay; drawn placeholder +
+  instructions when the file/card is absent
+- Software update (Settings): installed-version display, manifest
+  check at `HOSTED_BASE_URL/firmware/version.json`, WiFi OTA
+  install into the inactive slot with progress + sha256
+  verification (mbedtls on the device build), reboot on success,
+  clear non-bricking failures. Needs the real `HOSTED_BASE_URL`
+  and a published manifest + `.bin` to do anything; first
+  OTA-capable flash is by cable
 - Home circle: Home. Function button: warm backlight on/off.
 - Battery: warn at 20%
 
 TODO (not implemented — see `docs/DESIGN.md`):
 
-- **First device build + flash**: run `pio run -e esp32-s3-lite`
-  with internet (fetches platform + epdiy), fix any epdiy API
-  drift, flash, and pass the BOOT-held test pattern. Unverified
+- **First flash + hardware test**: both envs compile (see
+  above; epdiy pinned to 2.0.0). Flash `esp32-s3-lite` by cable
+  (this is also the first OTA-capable flash) and pass the
+  BOOT-held test pattern. Unverified
   until then: epdiy API names, panel rotation (`EINK_ROTATION`
   in `src/config.h` — flip if upside down), GT911 coordinate
   orientation/Home-circle reporting, PCA9535 button polarity,
@@ -431,8 +548,15 @@ TODO (not implemented — see `docs/DESIGN.md`):
   `generated_at` is the fallback.
 - **Power**: real deep sleep (`esp_deep_sleep_start`), wake on power
   button / touch.
-- **Sleep photo**: real `data/sleep-photo.jpg` (add the photo file;
-  do not commit personal photos unless you mean to).
+- **Sleep photo on card**: `data/sleep-photo.raw` is generated
+  (gitignored — do not commit the personal photo); copy it to the
+  TF card root as `/sleep-photo.raw`. Placeholder shows until
+  then.
+- **OTA publishing**: set the real `HOSTED_BASE_URL` in
+  `src/config.h` and publish `firmware/version.json` + the
+  `.bin` (with sha256) on the hosted page; bump
+  `FIRMWARE_VERSION` per release. Untested end-to-end until the
+  hosted page exists and a device is flashed.
 - **Solitaire**: cards cannot be moved back out of a foundation onto
   the tableau. **Chess**: promotion is always to queen. **Poker**:
   the CPU only acts in response to the player (no independent
