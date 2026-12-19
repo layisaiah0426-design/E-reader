@@ -9,8 +9,8 @@
 //     today vs goal, pages today, streak days)
 //   * List view or cover-grid view with real covers: a picture
 //     chosen on the Upload page, else the EPUB's embedded cover
-//     (JPEG decoded on-device, cached in /books/.covers/ — see
-//     book_cover.h), else a grayscale initials placeholder
+//     (JPEG/PNG decoded on-device, cached in /books/.covers/ —
+//     see book_cover.h), else a grayscale initials placeholder
 //   * Sort by title / recently opened / recently added; filter
 //     All / Reading / Finished / Want to Read; shelves (named,
 //     user-created collections, assign from book details)
@@ -42,7 +42,8 @@
 //     (original definitions, src/reader_features.cpp); unknown
 //     words can be saved to a Saved words list on the card for
 //     later lookup. No copyrighted dictionary is shipped.
-//   * Appearance (Aa): font size, line spacing, margins,
+//   * Appearance (Aa): font size, font family (Sans/Serif/Mono,
+//     width-wrapped), line spacing, margins,
 //     justification, theme (white / light grey / dark inverted),
 //     page-turn flash on/off, page/scroll mode, reading goal,
 //     dyslexia-friendly preset (wider letter/word spacing, bold
@@ -62,8 +63,9 @@
 // EPUB: ZIP central directory, container/OPF manifest/spine,
 // STORED + DEFLATED entries (src/inflate.*), chapter XHTML stripped
 // to text, dc:title/dc:creator + cover metadata from the OPF,
-// NCX/nav TOC; embedded JPEG cover extracted to /books/.covers/
-// on first list/open (PNG covers are not decoded on-device).
+// NCX/nav TOC; embedded JPEG/PNG cover extracted to
+// /books/.covers/ on first list/open (interlaced/16-bit PNG
+// keeps the placeholder).
 // Other ZIP methods -> clear on-screen message.
 // PDF: best-effort text extraction (src/pdf_text.*), cached in
 // /books/.cache/; scanned/image PDFs and encrypted PDFs show a

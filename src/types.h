@@ -35,6 +35,7 @@ struct Settings {
   uint8_t libraryFilter = 0;     // 0 all, 1 reading, 2 finished, 3 want to read
   bool readerDyslexiaPreset = false;  // wider letter/word spacing + bold
   bool readerRuler = false;      // reading-ruler band on current line
+  uint8_t readerFontFamily = 0;  // 0 Sans, 1 Serif, 2 Mono (Reader body)
 };
 
 // One-tap dyslexia-friendly preset (Reader Aa settings). Turning

@@ -186,14 +186,21 @@ without asking him first.
 - Page mode: **tap right = next, tap left = back, swipe works**.
 - **Endless Scroll mode**: tap / swipe up and down moves a couple of
   lines, no full page turns.
-- **Font size changeable in Settings.**
+- **Font size + font family changeable in Settings / Aa**:
+  Sans (classic 5x7), Serif, Mono. Serif/Mono are proportional
+  DejaVu-derived bitmaps (`tools/make_reader_fonts.py` ->
+  `src/reader_fonts.h`, Bitstream Vera license notice in the
+  header; ASCII + Latin-1 + common punctuation). Lines wrap to
+  real pixel widths per family; switching keeps your place;
+  dyslexia preset works in every family.
 - Bottom of the page shows **page % + time left** (in chapter/book).
 - **Apple Books-style library** (added Dec 19, 2026): Continue
   Reading card, reading-goal header (minutes/pages today, streak),
   list or cover-grid view with real covers (chosen picture on
-  the Upload page > embedded EPUB JPEG cover decoded/cached in
-  /books/.covers/ as 180x270 4bpp > initials placeholder; PNG
-  embedded covers and PDF first pages not decoded/rendered),
+  the Upload page > embedded EPUB JPEG/PNG cover decoded/cached
+  in /books/.covers/ as 180x270 4bpp > initials placeholder;
+  interlaced/16-bit PNG and PDF first pages not
+  decoded/rendered — choose a picture for those),
   sort title /
   recently opened / recently added, filter All / Reading /
   Finished / Want to Read, user shelves, per-book status
@@ -204,13 +211,23 @@ without asking him first.
   paragraph highlights + optional notes with `.txt` export,
   in-book search with snippets + prev/next, word lookup from a
   small built-in offline dictionary (original definitions) +
-  saved-words list, Appearance (Aa: font size, line spacing,
+  saved-words list, Appearance (Aa: font size, font family
+  Sans/Serif/Mono, line spacing,
   margins, justification, white/grey/dark theme, page-turn
   flash, page/scroll, goal, dyslexia-friendly preset — wider
-  letter/word spacing, bold 5x7 glyphs, wide line spacing/
+  letter/word spacing, bold glyphs, wide line spacing/
   margins, left-aligned — plus reading ruler moved line-by-line
   with left/right taps, page turn at page edges), book details,
   library.
+- **Backup / restore** (Upload page, PIN-gated; Settings ->
+  Backup / restore opens that page): download one ZIP (stored
+  entries) with library/shelves/saved words/stats, annotations,
+  progress, settings, FSRS state, habits, captures — books +
+  covers only with the include-books tick. Restore is two-step:
+  upload -> whole-archive validation (CRC, manifest version,
+  entry whitelist, JSON) + summary -> Apply; staging + rename,
+  NVS last, bad file changes nothing. No WiFi passwords in the
+  backup; ZIP is not encrypted.
 - Not possible / not faked: book store, audiobooks (no speaker),
   colour covers/highlights, cloud sync, precise text selection
   (whole-paragraph highlights only), full dictionary.

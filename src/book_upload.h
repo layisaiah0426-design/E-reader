@@ -3,7 +3,8 @@
 // book_upload.h — Upload your own books to the device yourself.
 //
 // Reachable from the Reader book list ("Upload books" button) and
-// from Settings / Reader per-app settings ("Upload books" row).
+// from Settings / Reader per-app settings ("Upload books" and
+// "Backup / restore" rows, both open this page).
 // No assistant / hosted page in the middle: the device itself
 // serves a small local web page.
 //
@@ -56,6 +57,11 @@
 // against someone sniffing the network; exit the screen when
 // done (the PIN dies with the session). Nothing is sent to the
 // internet and no book content is downloaded or hosted here.
+//
+// Backup & restore: the page also downloads a backup ZIP
+// (GET /backup, optional books+covers) and restores one
+// (POST /restore validates + summarises, POST /restore-apply
+// applies) — PIN required both ways, see backup.h.
 //
 // Cover pictures: the page can also set a book's cover — an
 // optional picture for the next uploaded book, and per-book

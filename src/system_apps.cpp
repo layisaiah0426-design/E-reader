@@ -124,14 +124,16 @@ enum SettingRow : uint8_t {
   ROW_LIBRARY_FILTER,
   ROW_READER_DYSLEXIA,
   ROW_READER_RULER,
+  ROW_READER_FONT,
   ROW_UPLOAD_BOOKS,  // action row (not a setting): opens book upload
+  ROW_BACKUP_RESTORE,  // action row: opens upload page (backup/restore)
   ROW_SOFTWARE_UPDATE,  // action row: opens OTA update screen
   ROW_COUNT
 };
 
 // Largest per-app row list (Reader, below). Sizes the row-id
 // buffer in perAppSettingsDraw and the g_perAppRows hit list.
-static const uint8_t MAX_PER_APP_ROWS = 14;
+static const uint8_t MAX_PER_APP_ROWS = 16;
 
 String settingRowLabel(uint8_t row) {
   switch (row) {
@@ -158,7 +160,9 @@ String settingRowLabel(uint8_t row) {
     case ROW_LIBRARY_FILTER: return "Library filter";
     case ROW_READER_DYSLEXIA: return "Dyslexia-friendly";
     case ROW_READER_RULER: return "Reading ruler";
+    case ROW_READER_FONT: return "Font";
     case ROW_UPLOAD_BOOKS: return "Upload books";
+    case ROW_BACKUP_RESTORE: return "Backup / restore";
     case ROW_SOFTWARE_UPDATE: return "Software update";
     default: return "";
   }
@@ -190,7 +194,11 @@ String settingRowValue(uint8_t row, const Settings &s) {
     case ROW_LIBRARY_FILTER: return libraryFilterLabel(s.libraryFilter);
     case ROW_READER_DYSLEXIA: return onOff(s.readerDyslexiaPreset);
     case ROW_READER_RULER: return onOff(s.readerRuler);
+    case ROW_READER_FONT:
+      return s.readerFontFamily == 1 ? "Serif"
+             : s.readerFontFamily == 2 ? "Mono" : "Sans";
     case ROW_UPLOAD_BOOKS: return "Open >";
+    case ROW_BACKUP_RESTORE: return "Upload page >";
     case ROW_SOFTWARE_UPDATE: return String(FIRMWARE_VERSION) + " >";
     default: return "";
   }
@@ -287,7 +295,11 @@ bool applySettingRow(uint8_t row, Settings &s) {
     case ROW_READER_RULER:
       s.readerRuler = !s.readerRuler;
       return true;
+    case ROW_READER_FONT:
+      s.readerFontFamily = (uint8_t)((s.readerFontFamily + 1) % 3);
+      return true;
     case ROW_UPLOAD_BOOKS:
+    case ROW_BACKUP_RESTORE:
     case ROW_SOFTWARE_UPDATE:
       return false;  // action rows: settingsTap reports 2 / 3
     default:
@@ -316,6 +328,7 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
   };
   if (appName.equalsIgnoreCase("Reader")) {
     add(ROW_FONT_SIZE);
+    add(ROW_READER_FONT);
     add(ROW_READER_MODE);
     add(ROW_READER_LINE_SPACING);
     add(ROW_READER_MARGIN);
@@ -329,6 +342,7 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
     add(ROW_READER_DYSLEXIA);
     add(ROW_READER_RULER);
     add(ROW_UPLOAD_BOOKS);
+    add(ROW_BACKUP_RESTORE);
   } else if (appName.equalsIgnoreCase("Timer")) {
     add(ROW_TIMER_FLASH);
   } else if (appName.equalsIgnoreCase("News")) {
@@ -648,12 +662,11 @@ void settingsDraw(Settings &s, const String &timeStr,
   statusBar(timeStr, batteryPct, wifiConnected);
   header("Settings");
 
-  // General Settings fit: the nine Reader appearance/library
-  // rows are intentionally skipped here -- they live in per-app
-  // Reader settings (font size, reader mode and Upload books
-  // stay below). All ROW_COUNT (23) rows at 54px from y=92 would
-  // end past the footer (~894) and nav bar (916); these
-  // 14 rows end at 848, clear of the footer, at full tap height.
+  // General Settings fit: the Reader appearance/library rows
+  // are intentionally skipped here -- they live in per-app
+  // Reader settings (font size, reader mode, Upload books and
+  // Backup / restore stay below). These 15 rows at 52px from
+  // y=92 end at 872, clear of the footer and nav bar (916).
   // g_settingsRows is still sized [ROW_COUNT], so the guard
   // below stays correct however many rows are listed here.
   static const uint8_t generalRows[] = {
@@ -661,10 +674,10 @@ void settingsDraw(Settings &s, const String &timeStr,
       ROW_BACKLIGHT_BRIGHTNESS, ROW_BATTERY_WARN, ROW_MORNING_FETCH,
       ROW_NEWS_SUMMARY, ROW_FLASHCARD_MODE, ROW_FLASHCARD_GOAL,
       ROW_AMBIENT_DECK, ROW_CALENDAR_VIEW, ROW_TIMER_FLASH,
-      ROW_UPLOAD_BOOKS, ROW_SOFTWARE_UPDATE,
+      ROW_UPLOAD_BOOKS, ROW_BACKUP_RESTORE, ROW_SOFTWARE_UPDATE,
   };
   int16_t y = CONTENT_Y + 56;
-  const int16_t rowH = 54;
+  const int16_t rowH = 52;  // 15 rows end at 872, clear of footer
   g_settingsRowCount = 0;
   for (uint8_t i = 0; i < sizeof(generalRows) / sizeof(generalRows[0]); i++) {
     uint8_t r = generalRows[i];
@@ -682,7 +695,8 @@ int settingsTap(int16_t x, int16_t y, Settings &s) {
   for (uint8_t i = 0; i < g_settingsRowCount; i++) {
     const RowRect &r = g_settingsRows[i];
     if (!inRect(x, y, r.x, r.y, r.w, r.h)) continue;
-    if (r.row == ROW_UPLOAD_BOOKS) return 2;  // caller opens upload
+    if (r.row == ROW_UPLOAD_BOOKS || r.row == ROW_BACKUP_RESTORE)
+      return 2;  // caller opens upload page (books + backup/restore)
     if (r.row == ROW_SOFTWARE_UPDATE) return 3;  // caller opens OTA
     if (!applySettingRow(r.row, s)) return 0;
     Store::saveSettings(s);
@@ -709,9 +723,9 @@ void perAppSettingsDraw(const String &appName, Settings &s) {
     return;
   }
   int16_t y = CONTENT_Y + 56;  // 92 on the 540x960 panel
-  // 14 Reader rows at 54px end at 92 + 756 = 848, above
-  // the nav bar at 916, so no smaller row height is needed.
-  const int16_t rowH = 54;
+  // 16 Reader rows: shrink row height so they end above the
+  // nav bar at 916 (16 x 50 = 800, 92 + 800 = 892).
+  const int16_t rowH = n > 14 ? 50 : 54;
   for (uint8_t i = 0; i < n; i++) {
     drawSettingRow(12, y, W - 24, rows[i], s);
     if (g_perAppRowCount < MAX_PER_APP_ROWS)
@@ -725,7 +739,8 @@ int perAppSettingsTap(int16_t x, int16_t y, const String &appName, Settings &s) 
   for (uint8_t i = 0; i < g_perAppRowCount; i++) {
     const RowRect &r = g_perAppRows[i];
     if (!inRect(x, y, r.x, r.y, r.w, r.h)) continue;
-    if (r.row == ROW_UPLOAD_BOOKS) return 2;  // caller opens upload
+    if (r.row == ROW_UPLOAD_BOOKS || r.row == ROW_BACKUP_RESTORE)
+      return 2;  // caller opens upload page (books + backup/restore)
     if (!applySettingRow(r.row, s)) return 0;
     Store::saveSettings(s);
     return 1;

@@ -25,6 +25,7 @@
 #include <cstring>
 #include <vector>
 
+#include "backup.h"
 #include "book_cover.h"
 #include "config.h"
 #include "cover_logic.h"
@@ -382,6 +383,31 @@ String uploadFormAndList(bool includeList, const String &pinForForms,
   page += "<p class=\"status\">EPUB, TXT and PDF all open in the "
           "Reader. PDFs are read as extracted text: scanned / "
           "image-only PDFs have no text to extract.</p>\n";
+  page += "<h2>Backup &amp; restore</h2>\n";
+  page += "<p>Download a backup ZIP of your library, shelves, "
+          "bookmarks, highlights, reading progress, settings, "
+          "flashcards, habits and saved words. Book files are "
+          "only included if you tick the box.</p>\n";
+  page += "<p><label><input type=\"checkbox\" id=\"backupbooks\"> "
+          "Include books + covers</label><br>";
+  page += "<button type=\"button\" id=\"backupdl\">Download backup</button> ";
+  page += "<span id=\"backupstatus\" class=\"status\"></span></p>\n";
+  page += "<form method=\"GET\" action=\"/backup\">"
+          "<input type=\"hidden\" name=\"pin\" class=\"pinsync\" value=\"" +
+          htmlEscape(pinForForms) + "\">"
+          "<label><input type=\"checkbox\" name=\"books\" value=\"1\"> "
+          "Include books + covers (no-JS)</label> "
+          "<button type=\"submit\">Download</button></form>\n";
+  page += "<p>Restore replaces library/settings/progress on the "
+          "device with the backup's. You will see a summary and "
+          "confirm before anything is applied.</p>\n";
+  page += "<form method=\"POST\" action=\"/restore\" "
+          "enctype=\"multipart/form-data\">\n";
+  page += "<input type=\"hidden\" name=\"pin\" class=\"pinsync\" value=\"" +
+          htmlEscape(pinForForms) + "\">\n";
+  page += "<input type=\"file\" name=\"backup\" accept=\".zip\" required> "
+          "<button type=\"submit\">Upload backup to restore</button>"
+          "</form>\n";
   page += "<div id=\"booklist\">\n";
   if (includeList) {
     page += bookListHtml(pinForForms);
@@ -400,7 +426,28 @@ plainPin=document.getElementById('plainpin'),unlock=document.getElementById('unl
 pin=pinInput.value||'',files=[],busy=false,
 newCover=document.getElementById('newcover');
 function okName(n){return /\.(epub|txt|pdf)$/i.test(n);}
-function setPin(v){pin=v;plainPin.value=v;}
+function setPin(v){pin=v;plainPin.value=v;
+  var sync=document.querySelectorAll('input.pinsync');
+  for(var i=0;i<sync.length;i++)sync[i].value=v;}
+var backupDl=document.getElementById('backupdl'),
+backupBooks=document.getElementById('backupbooks'),
+backupStatus=document.getElementById('backupstatus');
+if(backupDl)backupDl.addEventListener('click',function(){
+  if(pin.length!==4){backupStatus.textContent='Enter the PIN first.';
+    backupStatus.className='err';return;}
+  backupStatus.textContent='preparing backup...';backupStatus.className='status';
+  fetch('/backup?books='+(backupBooks.checked?'1':'0'),
+        {headers:{'X-Upload-Pin':pin}})
+  .then(function(r){if(!r.ok)return r.text().then(function(t){throw new Error(t);});
+    return r.blob();})
+  .then(function(blob){
+    var a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='eink-backup.zip';
+    document.body.appendChild(a);a.click();a.remove();
+    backupStatus.textContent='Backup downloaded.';backupStatus.className='ok';})
+  .catch(function(e){backupStatus.textContent='Backup failed: '+e.message;
+    backupStatus.className='err';});
+});
 function wireDeletes(){
   var forms=booklist.querySelectorAll('form.del');
   for(var i=0;i<forms.length;i++)(function(f){
@@ -983,6 +1030,180 @@ void handleCoverRemove() {
   server.send(200, "text/plain", "Cover removed for " + name);
 }
 
+
+// ---------------------------------------------------------------- backup
+// GET /backup?books=1 — stream a backup ZIP. PIN required.
+void handleBackupDownload() {
+  String err;
+  if (!checkPin(err)) {
+    server.send(403, "text/plain", err);
+    return;
+  }
+  bool includeBooks = server.arg("books") == "1";
+  std::vector<BackupEntry> plan;
+  BackupSummary summary;
+  if (!backupBuildPlan(includeBooks, plan, summary, err)) {
+    server.send(400, "text/plain", err);
+    return;
+  }
+  server.setContentLength(backupZipSize(plan));
+  server.sendHeader("Content-Disposition",
+                    "attachment; filename=eink-backup.zip");
+  server.send(200, "application/zip", "");
+  WiFiClient client = server.client();
+  bool ok = backupStream(
+      plan,
+      [&](const uint8_t *data, size_t len) {
+        return client.write(data, len) == len;
+      },
+      err);
+  Serial.print("[backup] download ");
+  Serial.println(ok ? summary.describe() : ("failed: " + err));
+  if (ok) {
+    g_lastResult = "Backup downloaded: " + summary.describe();
+    g_changed = true;
+  }
+}
+
+// POST /restore — multipart pin + backup file, streamed to a
+// staged temp file, validated, then a summary + confirm form.
+// Nothing is applied until POST /restore-apply.
+const char kRestoreUploadTmp[] = "/books/.restore-upload.tmp";
+File g_restoreFile;
+bool g_restoreOpen = false;
+bool g_restoreRejected = false;
+bool g_restorePinBad = false;
+String g_restoreError;
+uint32_t g_restoreBytes = 0;
+const uint32_t kMaxRestoreBytes = 512UL * 1024 * 1024;
+
+void closeRestoreUpload(bool removeTmp) {
+  if (g_restoreOpen) {
+    g_restoreFile.close();
+    g_restoreOpen = false;
+  }
+  if (removeTmp && g_sdReady) SD.remove(kRestoreUploadTmp);
+}
+
+void handleRestoreFile() {
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    g_restoreRejected = false;
+    g_restorePinBad = false;
+    g_restoreError = "";
+    g_restoreBytes = 0;
+    String pinErr;
+    if (!checkPin(pinErr)) {
+      g_restoreRejected = true;
+      g_restorePinBad = true;
+      g_restoreError = pinErr;
+    } else if (!g_sdReady) {
+      g_restoreRejected = true;
+      g_restoreError = "No SD card in the device.";
+    } else {
+      SD.mkdir(BOOKS_DIR);
+      SD.remove(kRestoreUploadTmp);
+      g_restoreFile = SD.open(kRestoreUploadTmp, FILE_WRITE);
+      g_restoreOpen = (bool)g_restoreFile;
+      if (!g_restoreOpen) {
+        g_restoreRejected = true;
+        g_restoreError = "Could not open the SD card for writing.";
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (g_restoreRejected || !g_restoreOpen) return;
+    g_restoreBytes += upload.currentSize;
+    if (g_restoreBytes > kMaxRestoreBytes) {
+      g_restoreRejected = true;
+      g_restoreError = "Backup file is larger than 512 MB.";
+      closeRestoreUpload(true);
+      return;
+    }
+    if (g_restoreFile.write(upload.buf, upload.currentSize) !=
+        upload.currentSize) {
+      g_restoreRejected = true;
+      g_restoreError = "SD card write failed (card full?).";
+      closeRestoreUpload(true);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (g_restoreOpen) {
+      g_restoreFile.close();
+      g_restoreOpen = false;
+    }
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    g_restoreRejected = true;
+    g_restoreError = "Restore upload was interrupted.";
+    closeRestoreUpload(true);
+  }
+}
+
+void handleRestoreDone() {
+  String page = pageHead("Restore — E-ink Display");
+  BackupSummary summary;
+  String err = g_restoreError;
+  bool ok = !g_restoreRejected && g_restoreBytes > 0 &&
+            backupValidateFile(kRestoreUploadTmp, summary, err);
+  if (!ok) {
+    closeRestoreUpload(true);
+    if (err.length() == 0) err = "That backup could not be read.";
+    page += "<h1>Restore failed</h1>\n";
+    page += "<p class=\"err\">" + htmlEscape(err) + "</p>\n";
+    page += "<p>Nothing was changed on the device.</p>\n";
+    page += uploadFormAndList(!g_restorePinBad,
+                              g_restorePinBad ? "" : suppliedPin(),
+                              g_restorePinBad ? err : "");
+    server.send(g_restorePinBad ? 403 : 400, "text/html", page);
+    return;
+  }
+  page += "<h1>Restore this backup?</h1>\n";
+  page += "<p class=\"ok\">Backup looks valid: " +
+          htmlEscape(summary.describe()) + ".</p>\n";
+  page += "<p>Applying replaces your library, shelves, "
+          "bookmarks, highlights, progress, settings, flashcards "
+          "and habits with the backup's" +
+          String(summary.includesBooks
+                     ? ", and overwrites same-name books/covers."
+                     : ". Book files on the card are kept.") +
+          "</p>\n";
+  page += "<form method=\"POST\" action=\"/restore-apply\">";
+  page += "<input type=\"hidden\" name=\"pin\" value=\"" +
+          htmlEscape(suppliedPin()) + "\">";
+  page += "<button type=\"submit\">Apply restore</button></form>\n";
+  page += "<p><a href=\"/?pin=" + htmlEscape(suppliedPin()) +
+          "\">Cancel — back to upload page</a></p>\n";
+  page += "</body></html>\n";
+  server.send(200, "text/html", page);
+}
+
+// POST /restore-apply — apply the staged, validated backup.
+void handleRestoreApply() {
+  String page = pageHead("Restore — E-ink Display");
+  String err;
+  if (!checkPin(err)) {
+    page += "<h1>Restore failed</h1>\n";
+    page += "<p class=\"err\">" + htmlEscape(err) + "</p>\n";
+    page += uploadFormAndList(false, "", err);
+    server.send(403, "text/html", page);
+    return;
+  }
+  BackupSummary summary;
+  bool ok = backupApplyFile(kRestoreUploadTmp, summary, err);
+  SD.remove(kRestoreUploadTmp);
+  if (ok) {
+    g_changed = true;
+    g_lastResult = "Restored backup: " + summary.describe();
+    page += "<h1>Restored</h1>\n";
+    page += "<p class=\"ok\">" + htmlEscape(summary.describe()) +
+            " applied. Exit the Upload screen on the device to "
+            "see your library.</p>\n";
+  } else {
+    page += "<h1>Restore failed</h1>\n";
+    page += "<p class=\"err\">" + htmlEscape(err) + "</p>\n";
+  }
+  page += uploadFormAndList(true, suppliedPin(), "");
+  server.send(ok ? 200 : 400, "text/html", page);
+}
+
 void handleNotFound() {
   // Captive-portal friendly (AP mode): unknown paths go to the page.
   server.sendHeader("Location", "/");
@@ -1000,6 +1221,9 @@ void registerRoutes() {
   server.on("/cover", HTTP_GET, handleCoverGet);
   server.on("/cover", HTTP_POST, handleCoverDone, handleCoverFile);
   server.on("/cover-remove", HTTP_POST, handleCoverRemove);
+  server.on("/backup", HTTP_GET, handleBackupDownload);
+  server.on("/restore", HTTP_POST, handleRestoreDone, handleRestoreFile);
+  server.on("/restore-apply", HTTP_POST, handleRestoreApply);
   server.onNotFound(handleNotFound);
   g_routesRegistered = true;
 }
@@ -1086,6 +1310,7 @@ bool bookUploadLoop() {
 void bookUploadStop() {
   if (!g_active) return;
   closeUploadFile(true);  // drop any half-finished upload
+  closeRestoreUpload(true);  // staged restore expires with session
   if (g_serving) server.stop();
   if (g_usingAp) {
     dnsServer.stop();

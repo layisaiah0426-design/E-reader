@@ -138,7 +138,7 @@ bool s_wordFromReading = false;
 
 uint32_t s_openMillis = 0;   // session start / last stats flush
 int s_sessionPages = 0;      // page turns since last stats flush
-int s_maxChars = 40;
+int16_t s_availW = 492;  // text column width, set by repaginate()
 std::vector<int> s_lineCharOffsets;  // char offset per wrapped line
 
 struct Hit { int16_t x, y, w, h; int id; int index; };
@@ -253,14 +253,31 @@ bool jsonIntField(const String &json, const char *field, int &out) {
   return true;
 }
 
+uint32_t fnvHash(const String &s) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < (int)s.length(); i++) {
+    h ^= (uint8_t)s[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+// NVS keys cap at 15 chars and Store::saveGame prefixes "game_",
+// so the progress key is a hash: "game_rp<8 hex>" is exactly 15.
+// (The old "reader:<filename>" key overflowed and never saved
+// for real filenames; reads fall back to it just in case.)
 String progressKey(const String &filename) {
-  String k = "reader:";
-  k += filename;
-  return k;
+  char buf[16];
+  snprintf(buf, sizeof(buf), "rp%08lx", (unsigned long)fnvHash(filename));
+  return String(buf);
+}
+String loadProgressRaw(const String &filename) {
+  String raw = Store::loadGame(progressKey(filename));
+  if (raw.length() == 0) raw = Store::loadGame("reader:" + filename);
+  return raw;
 }
 
 int savedProgressPct(const String &filename) {
-  String raw = Store::loadGame(progressKey(filename));
+  String raw = loadProgressRaw(filename);
   if (raw.length() == 0) return 0;
   int pct = 0;
   if (!jsonIntField(raw, "pct", pct)) return 0;
@@ -313,15 +330,17 @@ int16_t marginPx() {
          : s_settings.readerMargin >= 2 ? 48 : 24;
 }
 int16_t lineHeightPx() {
-  int16_t base = 8 * s_fontSize;
+  // Serif/Mono glyphs are 21px tall at Medium (vs Sans 14px),
+  // so their line box is taller at every size.
+  int16_t base = (s_settings.readerFontFamily == 0 ? 8 : 11) * s_fontSize;
   int16_t h = base + (s_settings.readerLineSpacing == 0 ? 1
                       : s_settings.readerLineSpacing >= 2 ? 10 : 5);
   if (s_settings.readerDyslexiaPreset) h += 4;
   return h;
 }
 // Dyslexia preset spacing (px): extra after every letter and
-// after every space. The 5x7 bitmap font itself cannot change
-// shape/weight beyond the 1px bold offset Ui already draws.
+// after every space. Applies in every font family; bold is the
+// 1px offset Ui draws.
 int16_t letterExtraPx() {
   return s_settings.readerDyslexiaPreset ? (int16_t)s_fontSize : 0;
 }
@@ -337,9 +356,35 @@ String truncStr(const String &in, int maxChars) {
   return in.substring(0, maxChars - 3) + "...";
 }
 
-// Wrap one paragraph into lines of at most maxCharsPerLine, by words
-// (long words are hard-split). Appends to `out`.
-void wrapParagraph(const String &para, int16_t maxChars,
+// Pixel width of a word/line in the current Reader font.
+int16_t readerWidth(const String &text) {
+  return Ui::readerTextWidth(text, s_fontSize,
+                             s_settings.readerFontFamily,
+                             letterExtraPx(), wordExtraPx());
+}
+
+// Longest prefix of `word` (in bytes, never splitting a UTF-8
+// sequence) that fits availW; at least one codepoint.
+int fitPrefixBytes(const String &word, int16_t availW) {
+  int len = (int)word.length();
+  int best = 0;
+  int i = 0;
+  while (i < len) {
+    uint8_t c = (uint8_t)word[i];
+    int step = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (i + step > len) step = len - i;
+    if (readerWidth(word.substring(0, i + step)) > availW && best > 0)
+      break;
+    i += step;
+    best = i;
+  }
+  return best > 0 ? best : len;
+}
+
+// Wrap one paragraph into lines that fit availW pixels in the
+// current font family/size (proportional Serif included), by
+// words; long words are hard-split. Appends to `out`.
+void wrapParagraph(const String &para, int16_t availW,
                    std::vector<String> &out,
                    std::vector<int> &outOffsets, int paraCharStart) {
   if (para.length() == 0) {
@@ -358,21 +403,24 @@ void wrapParagraph(const String &para, int16_t maxChars,
     if (end < 0) end = len;
     String word = para.substring(start, end);
     int wordStart = start;
-    while ((int)word.length() > maxChars) {
+    while (readerWidth(word) > availW) {
       if (line.length() > 0) {
         out.push_back(line);
         outOffsets.push_back(paraCharStart + lineStart);
         line = "";
       }
-      out.push_back(word.substring(0, maxChars));
+      int cut = fitPrefixBytes(word, availW);
+      out.push_back(word.substring(0, cut));
       outOffsets.push_back(paraCharStart + wordStart);
-      word = word.substring(maxChars);
-      wordStart += maxChars;
+      word = word.substring(cut);
+      wordStart += cut;
+      if (word.length() == 0) break;
     }
+    if (word.length() == 0) { start = end + 1; continue; }
     if (line.length() == 0) {
       line = word;
       lineStart = wordStart;
-    } else if ((int)(line.length() + 1 + word.length()) <= maxChars) {
+    } else if (readerWidth(line + " " + word) <= availW) {
       line += " ";
       line += word;
     } else {
@@ -400,13 +448,11 @@ void repaginate() {
   s_linesPerPage = availH / lineH;
   if (s_linesPerPage < 1) s_linesPerPage = 1;
 
-  // Char cell incl. dyslexia letter spacing; word spacing adds
-  // roughly wordExtraPx per ~5 chars, folded in so lines fit.
-  int32_t cell5 = (int32_t)(Ui::charWidth(size) + letterExtraPx()) * 5 +
-                  wordExtraPx();
-  int16_t maxChars = (int16_t)((Ui::W - 2 * marginPx()) * 5 / cell5);
-  if (maxChars < 1) maxChars = 1;
-  s_maxChars = maxChars;
+  (void)size;
+  // Lines wrap to the pixel width of the chosen font family.
+  int16_t availW = Ui::W - 2 * marginPx();
+  if (availW < 40) availW = 40;
+  s_availW = availW;
 
   s_lines.clear();
   s_lineCharOffsets.clear();
@@ -426,7 +472,7 @@ void repaginate() {
       s_chapters.push_back(ch);
       nextBoundary++;
     }
-    wrapParagraph(para, maxChars, s_lines, s_lineCharOffsets, charPos);
+    wrapParagraph(para, availW, s_lines, s_lineCharOffsets, charPos);
     if (nl < 0) break;
     charPos = nl + 1;
     start = nl + 1;
@@ -1184,14 +1230,6 @@ String epubMetaFromFile(const String &path, String &authorOut,
 // per-book meta, shelves, saved words, daily reading stats and the
 // monotonic last-opened counter. Annotations live per book in
 // /books/.annotations/<stem>.json (NVS hash-key fallback).
-uint32_t fnvHash(const String &s) {
-  uint32_t h = 2166136261u;
-  for (int i = 0; i < (int)s.length(); i++) {
-    h ^= (uint8_t)s[i];
-    h *= 16777619u;
-  }
-  return h;
-}
 String annotationsPath(const String &filename) {
   return String(kAnnotationsDir) + "/" + stripExtension(filename) + ".json";
 }
@@ -1539,7 +1577,7 @@ PdfResult loadPdf(const String &path, const String &filename, String &out) {
 }
 
 void restoreProgress() {
-  String raw = Store::loadGame(progressKey(s_current.filename));
+  String raw = loadProgressRaw(s_current.filename);
   if (raw.length() == 0) {
     s_lineOffset = 0;
     return;
@@ -1884,17 +1922,21 @@ void drawReadingPage(bool highlightPick) {
         line.length() > 0) {
       bool paraEnd = idx + 1 >= (int)s_lines.size() ||
                      s_lines[idx + 1].length() == 0;
-      if (!paraEnd)
-        line = String(readerfeat::justifyLine(
-                          std::string(line.c_str()), (size_t)s_maxChars)
-                          .c_str());
+      if (!paraEnd) {
+        // Pad with extra spaces until the line fills the column
+        // in the current font (proportional fonts included).
+        int16_t spaceW = readerWidth(" ");
+        int pad = spaceW > 0 ? (s_availW - readerWidth(line)) / spaceW : 0;
+        if (pad > 0)
+          line = String(readerfeat::justifyLine(
+                            std::string(line.c_str()),
+                            (size_t)(line.length() + pad))
+                            .c_str());
+      }
     }
-    if (s_settings.readerDyslexiaPreset) {
-      Ui::textSpaced(margin, ly, line, s_fontSize, letterExtraPx(),
-                     wordExtraPx(), true);
-    } else {
-      Ui::text(margin, ly, line, s_fontSize);
-    }
+    Ui::textReader(margin, ly, line, s_fontSize,
+                   s_settings.readerFontFamily, letterExtraPx(),
+                   wordExtraPx(), s_settings.readerDyslexiaPreset);
   }
 
   int pct = readerPagePct();
@@ -2042,8 +2084,11 @@ void drawAppearance() {
                    : s_settings.readerMargin >= 2 ? "Wide" : "Normal";
   String theme = s_settings.readerTheme == 2 ? "Dark"
                  : s_settings.readerTheme == 1 ? "Grey" : "White";
+  String family = s_settings.readerFontFamily == 1 ? "Serif"
+                  : s_settings.readerFontFamily == 2 ? "Mono" : "Sans";
   Row rows[] = {
       {"Font size", s_fontSize <= 1 ? "Small" : s_fontSize >= 3 ? "Large" : "Medium"},
+      {"Font", family},
       {"Line spacing", spacing},
       {"Margins", margins},
       {"Justify text", s_settings.readerJustify ? "On" : "Off"},
@@ -2056,8 +2101,8 @@ void drawAppearance() {
       {"Back to page", ">"},
   };
   int16_t y = Ui::CONTENT_Y + 52;
-  const int16_t rowH = 56;
-  for (int i = 0; i < 11; i++) {
+  const int16_t rowH = 52;
+  for (int i = 0; i < 12; i++) {
     int16_t rowY = y + i * rowH;
     Ui::text(kMargin, rowY + 10, rows[i].label, 2);
     int16_t vw = rows[i].value.length() * Ui::charWidth(2);
@@ -2354,29 +2399,34 @@ int handleAppearanceRow(int row, Settings &settings) {
       s_settings.fontSize = s_fontSize;
       repaginateNeeded = true;
       break;
-    case 1:
+    case 1:  // Font family: Sans -> Serif -> Mono
+      s_settings.readerFontFamily =
+          (uint8_t)((s_settings.readerFontFamily + 1) % 3);
+      repaginateNeeded = true;
+      break;
+    case 2:
       s_settings.readerLineSpacing =
           (uint8_t)((s_settings.readerLineSpacing + 1) % 3);
       repaginateNeeded = true;
       break;
-    case 2:
+    case 3:
       s_settings.readerMargin = (uint8_t)((s_settings.readerMargin + 1) % 3);
       repaginateNeeded = true;
       break;
-    case 3: s_settings.readerJustify = !s_settings.readerJustify; break;
-    case 4:
+    case 4: s_settings.readerJustify = !s_settings.readerJustify; break;
+    case 5:
       s_settings.readerTheme = (uint8_t)((s_settings.readerTheme + 1) % 3);
       break;
-    case 5:
+    case 6:
       s_settings.readerPageAnim =
           (uint8_t)((s_settings.readerPageAnim + 1) % 2);
       break;
-    case 6:
+    case 7:
       s_scrollMode = !s_scrollMode;
       s_settings.readerScrollMode = s_scrollMode;
       repaginateNeeded = true;
       break;
-    case 7: {
+    case 8: {
       static const uint8_t goals[] = {5, 10, 20, 30, 45, 60};
       int gi = 2;
       for (int i = 0; i < 6; i++)
@@ -2384,17 +2434,17 @@ int handleAppearanceRow(int row, Settings &settings) {
       s_settings.readingGoalMin = goals[(gi + 1) % 6];
       break;
     }
-    case 8:
+    case 9:
       applyReaderDyslexiaPreset(s_settings,
                                 !s_settings.readerDyslexiaPreset);
       s_rulerLine = 0;
       repaginateNeeded = true;
       break;
-    case 9:
+    case 10:
       s_settings.readerRuler = !s_settings.readerRuler;
       s_rulerLine = 0;
       break;
-    case 10: s_view = RView::Reading; break;
+    case 11: s_view = RView::Reading; break;
     default: break;
   }
   syncSettingsOut(settings);
@@ -2678,7 +2728,8 @@ int handleHit(const Hit &hit, Settings &settings) {
 // ------------------------------------------------------------------ public API
 void readerSyncSettings(const Settings &settings) {
   // Keep the open book's font/mode in step with Settings.
-  bool fontChanged = settings.fontSize != s_fontSize;
+  bool fontChanged = settings.fontSize != s_fontSize ||
+                     settings.readerFontFamily != s_settings.readerFontFamily;
   s_settings = settings;
   s_scrollMode = settings.readerScrollMode;
   if (s_open && fontChanged) {

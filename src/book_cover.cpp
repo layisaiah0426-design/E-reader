@@ -2,12 +2,15 @@
 // (greyImage into the 4bpp framebuffer); JPEG decode via
 // TJpg_Decoder (Bodmer, FreeBSD-style licence) into a PSRAM
 // grayscale buffer, then centre-crop + Floyd-Steinberg to the
-// 180x270 4bpp cover format. PNG is not decoded on-device.
+// 180x270 4bpp cover format. PNG decodes via PNGdec (BitBank,
+// Apache-2.0) into the same buffer; interlaced and 16-bit PNGs
+// are not supported by that decoder and keep the placeholder.
 
 #include "book_cover.h"
 
 #include <FS.h>
 #include <SD.h>
+#include <PNGdec.h>
 #include <TJpg_Decoder.h>
 #include <esp_heap_caps.h>
 #include <string.h>
@@ -135,26 +138,26 @@ bool coverDraw(int16_t x, int16_t y, int16_t w, int16_t h,
 
 namespace {
 
-// TJpg_Decoder output sink: decoded RGB565 blocks -> grayscale
-// buffer (decodedW x decodedH, one byte per pixel, 0..255).
-uint8_t *g_jpgGrey = nullptr;
-int g_jpgW = 0;
-int g_jpgH = 0;
+// Decoded grayscale cover (one byte per pixel, 0..255), filled
+// by either the JPEG or PNG decoder below.
+uint8_t *g_decGrey = nullptr;
+int g_decW = 0;
+int g_decH = 0;
 
 bool jpgOutput(int16_t x, int16_t y, uint16_t w, uint16_t h,
                uint16_t *bitmap) {
-  if (!g_jpgGrey) return false;
+  if (!g_decGrey) return false;
   for (int row = 0; row < h; row++) {
     int yy = y + row;
-    if (yy < 0 || yy >= g_jpgH) continue;
+    if (yy < 0 || yy >= g_decH) continue;
     for (int col = 0; col < w; col++) {
       int xx = x + col;
-      if (xx < 0 || xx >= g_jpgW) continue;
+      if (xx < 0 || xx >= g_decW) continue;
       uint16_t px = bitmap[row * w + col];
       int r = ((px >> 11) & 0x1F) * 255 / 31;
       int g = ((px >> 5) & 0x3F) * 255 / 63;
       int b = (px & 0x1F) * 255 / 31;
-      g_jpgGrey[(size_t)yy * g_jpgW + xx] =
+      g_decGrey[(size_t)yy * g_decW + xx] =
           (uint8_t)coverfeat::luminanceFromRgb(r, g, b);
     }
   }
@@ -164,17 +167,29 @@ bool jpgOutput(int16_t x, int16_t y, uint16_t w, uint16_t h,
 bool isJpeg(const uint8_t *data, size_t len) {
   return len > 3 && data[0] == 0xFF && data[1] == 0xD8;
 }
+bool isPng(const uint8_t *data, size_t len) {
+  static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+  return len > 8 && memcmp(data, kSig, 8) == 0;
+}
 
-}  // namespace
+bool allocDecGrey(int w, int h) {
+  size_t bytes = (size_t)w * h;
+  g_decGrey = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+  if (!g_decGrey) g_decGrey = (uint8_t *)malloc(bytes);
+  if (!g_decGrey) return false;
+  memset(g_decGrey, 0xFF, bytes);  // white where decode leaves gaps
+  g_decW = w;
+  g_decH = h;
+  return true;
+}
+void freeDecGrey() {
+  free(g_decGrey);
+  g_decGrey = nullptr;
+  g_decW = g_decH = 0;
+}
 
-bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
-                        size_t len) {
-  if (!data || len == 0 || len > kMaxCoverImageBytes) return false;
-  if (!isJpeg(data, len)) {
-    // PNG/GIF/WebP embedded covers are not decoded on-device.
-    Serial.println("[cover] embedded cover is not JPEG; placeholder kept");
-    return false;
-  }
+// JPEG -> g_decGrey (TJpg scale keeps decoded size bounded).
+bool decodeJpeg(const uint8_t *data, size_t len) {
   uint16_t srcW = 0, srcH = 0;
   if (!TJpgDec.getJpgSize(&srcW, &srcH, data, (uint32_t)len) ||
       srcW == 0 || srcH == 0) {
@@ -196,24 +211,101 @@ bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
   int decH = (int)srcH / scale;
   if (decW < 1 || decH < 1 || decW > kMaxDecodedW || decH > kMaxDecodedH)
     return false;
-
-  size_t greyBytes = (size_t)decW * decH;
-  g_jpgGrey = (uint8_t *)heap_caps_malloc(greyBytes, MALLOC_CAP_SPIRAM);
-  if (!g_jpgGrey) g_jpgGrey = (uint8_t *)malloc(greyBytes);
-  if (!g_jpgGrey) return false;
-  memset(g_jpgGrey, 0xFF, greyBytes);
-  g_jpgW = decW;
-  g_jpgH = decH;
-
+  if (!allocDecGrey(decW, decH)) return false;
   TJpgDec.setJpgScale(scale);
   TJpgDec.setSwapBytes(false);
   TJpgDec.setCallback(jpgOutput);
-  bool decoded = TJpgDec.drawJpg(0, 0, data, (uint32_t)len);
-  if (!decoded) {
-    free(g_jpgGrey);
-    g_jpgGrey = nullptr;
+  if (!TJpgDec.drawJpg(0, 0, data, (uint32_t)len)) {
+    freeDecGrey();
     return false;
   }
+  return true;
+}
+
+// PNG -> g_decGrey via PNGdec. The decoder object holds a 32KB
+// inflate window, so it is allocated in PSRAM on first use
+// (not static internal RAM, not on the stack).
+PNG *g_pngPtr = nullptr;
+PNG &pngDecoder() {
+  if (!g_pngPtr) {
+    g_pngPtr = (PNG *)heap_caps_malloc(sizeof(PNG), MALLOC_CAP_SPIRAM);
+    if (!g_pngPtr) g_pngPtr = (PNG *)malloc(sizeof(PNG));
+    if (g_pngPtr) memset(g_pngPtr, 0, sizeof(PNG));
+  }
+  return *g_pngPtr;
+}
+uint16_t *g_pngLine = nullptr;  // one RGB565 line, sized to width
+
+int pngDraw(PNGDRAW *draw) {
+  if (!g_decGrey || !g_pngLine || draw->y < 0 || draw->y >= g_decH)
+    return 0;
+  // Alpha composited over white (background 0x00FFFFFF, BGR
+  // byte order per PNGdec); palette/grey/RGB all become RGB565.
+  pngDecoder().getLineAsRGB565(draw, g_pngLine, PNG_RGB565_LITTLE_ENDIAN,
+                        0x00FFFFFF);
+  int w = draw->iWidth < g_decW ? draw->iWidth : g_decW;
+  for (int x = 0; x < w; x++) {
+    uint16_t px = g_pngLine[x];
+    int r = ((px >> 11) & 0x1F) * 255 / 31;
+    int g = ((px >> 5) & 0x3F) * 255 / 63;
+    int b = (px & 0x1F) * 255 / 31;
+    g_decGrey[(size_t)draw->y * g_decW + x] =
+        (uint8_t)coverfeat::luminanceFromRgb(r, g, b);
+  }
+  return 1;
+}
+
+bool decodePng(const uint8_t *data, size_t len) {
+  PNG &png = pngDecoder();
+  if (!g_pngPtr) return false;
+  // PNGdec takes a non-const buffer but does not modify it.
+  if (png.openRAM((uint8_t *)data, (int)len, pngDraw) != PNG_SUCCESS)
+    return false;
+  int w = png.getWidth();
+  int h = png.getHeight();
+  // PNGdec limits: no Adam7 interlace, no 16-bit channels.
+  bool ok = w >= 1 && h >= 1 && w <= kMaxDecodedW && h <= kMaxDecodedH &&
+            !png.isInterlaced();
+  if (ok) ok = allocDecGrey(w, h);
+  if (ok) {
+    g_pngLine = (uint16_t *)heap_caps_malloc((size_t)w * 2,
+                                             MALLOC_CAP_SPIRAM);
+    if (!g_pngLine) g_pngLine = (uint16_t *)malloc((size_t)w * 2);
+    ok = g_pngLine != nullptr;
+  }
+  if (ok) ok = png.decode(nullptr, 0) == PNG_SUCCESS;
+  free(g_pngLine);
+  g_pngLine = nullptr;
+  png.close();
+  if (!ok) freeDecGrey();
+  return ok;
+}
+
+}  // namespace
+
+bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
+                        size_t len) {
+  if (!data || len == 0 || len > kMaxCoverImageBytes) return false;
+  bool decoded = false;
+  const char *kind = "";
+  if (isJpeg(data, len)) {
+    decoded = decodeJpeg(data, len);
+    kind = "JPEG";
+  } else if (isPng(data, len)) {
+    decoded = decodePng(data, len);
+    kind = "PNG";
+  } else {
+    Serial.println("[cover] embedded cover is not JPEG/PNG; placeholder kept");
+    return false;
+  }
+  if (!decoded) {
+    Serial.print("[cover] embedded ");
+    Serial.print(kind);
+    Serial.println(" cover failed to decode; placeholder kept");
+    return false;
+  }
+  int decW = g_decW;
+  int decH = g_decH;
 
   // Centre-crop to 2:3, resample to 180x270, Floyd-Steinberg
   // dither to 16 grey levels (float error buffer, PSRAM).
@@ -227,19 +319,17 @@ bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
   if (!work || !raw) {
     free(work);
     free(raw);
-    free(g_jpgGrey);
-    g_jpgGrey = nullptr;
+    freeDecGrey();
     return false;
   }
   for (int y = 0; y < H; y++) {
     int sy = crop.y + coverfeat::scaleCoord(y, H, crop.h);
     for (int x = 0; x < W; x++) {
       int sx = crop.x + coverfeat::scaleCoord(x, W, crop.w);
-      work[(size_t)y * W + x] = (float)g_jpgGrey[(size_t)sy * decW + sx];
+      work[(size_t)y * W + x] = (float)g_decGrey[(size_t)sy * decW + sx];
     }
   }
-  free(g_jpgGrey);
-  g_jpgGrey = nullptr;
+  freeDecGrey();
 
   memset(raw, 0, coverfeat::kCoverBytes);
   for (int y = 0; y < H; y++) {
@@ -261,7 +351,9 @@ bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
   bool ok = coverSaveRaw(bookFilename, raw, coverfeat::kCoverBytes);
   free(raw);
   if (ok) {
-    Serial.print("[cover] embedded JPEG cover cached for ");
+    Serial.print("[cover] embedded ");
+    Serial.print(kind);
+    Serial.print(" cover cached for ");
     Serial.println(bookFilename);
   }
   return ok;

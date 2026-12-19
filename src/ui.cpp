@@ -14,6 +14,7 @@
 
 #include "ui.h"
 #include "hw.h"
+#include "reader_fonts.h"
 
 #include <esp_heap_caps.h>
 #include <string.h>
@@ -187,6 +188,119 @@ void textSpaced(int16_t x, int16_t y, const String &s, uint8_t size,
       }
     }
     cx += 6 * size + letterExtraPx + (c == ' ' ? wordExtraPx : 0);
+  }
+}
+
+// ------------------------------------------------ Reader fonts
+// Serif/Mono glyphs are 18x21 bitmaps at base size 2 (Medium);
+// Small scales x0.5 and Large x1.5, nearest-neighbour. Advances
+// scale the same way, so width math and drawing always agree.
+namespace {
+
+// Decode one UTF-8 codepoint at byte i; advances i past it.
+// Invalid bytes decode as '?' consuming one byte.
+uint32_t nextCodepoint(const String &s, size_t &i) {
+  uint8_t c = (uint8_t)s[i];
+  if (c < 0x80) { i++; return c; }
+  int extra = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : 0;
+  if (extra == 0 || i + extra >= s.length()) { i++; return '?'; }
+  uint32_t cp = c & (0x7F >> (extra + 1));
+  for (int k = 1; k <= extra; k++) {
+    uint8_t cc = (uint8_t)s[i + k];
+    if ((cc & 0xC0) != 0x80) { i++; return '?'; }
+    cp = (cp << 6) | (cc & 0x3F);
+  }
+  i += extra + 1;
+  return cp;
+}
+
+// Glyph table index for a codepoint, or '?' when unsupported.
+int readerGlyphIndex(uint32_t cp) {
+  using namespace readerfont;
+  if (cp >= (uint32_t)kFirstCp && cp <= (uint32_t)kLastCp)
+    return (int)cp - kFirstCp;
+  for (int i = 0; i < kExtraCount; i++)
+    if (kExtraCps[i] == cp) return (kLastCp - kFirstCp + 1) + i;
+  return '?' - kFirstCp;
+}
+
+int16_t scaledAdvance(uint8_t baseAdvance, uint8_t size) {
+  // size 1 = x0.5, 2 = x1, 3 = x1.5 (rounded, min 2px).
+  int16_t adv = (size <= 1) ? (baseAdvance + 1) / 2
+                : (size >= 3) ? (baseAdvance * 3 + 1) / 2
+                              : baseAdvance;
+  return adv < 2 ? 2 : adv;
+}
+
+const uint8_t *readerAdvances(uint8_t family) {
+  return family == 2 ? readerfont::kMonoAdvance
+                     : readerfont::kSerifAdvance;
+}
+const uint8_t *readerBitmap(uint8_t family, int glyphIdx) {
+  return family == 2 ? readerfont::kMonoBitmaps[glyphIdx]
+                     : readerfont::kSerifBitmaps[glyphIdx];
+}
+
+}  // namespace
+
+int16_t readerTextWidth(const String &s, uint8_t size, uint8_t family,
+                        int16_t letterExtraPx, int16_t wordExtraPx) {
+  if (size == 0) size = 1;
+  if (family == 0) {
+    // Sans: fixed 6*size cell per byte, as textSpaced draws it.
+    int32_t w = 0;
+    for (size_t i = 0; i < s.length(); i++)
+      w += charWidth(size) + letterExtraPx + (s[i] == ' ' ? wordExtraPx : 0);
+    return (int16_t)w;
+  }
+  const uint8_t *adv = readerAdvances(family);
+  int32_t w = 0;
+  size_t i = 0;
+  while (i < s.length()) {
+    uint32_t cp = nextCodepoint(s, i);
+    w += scaledAdvance(adv[readerGlyphIndex(cp)], size) + letterExtraPx +
+         (cp == ' ' ? wordExtraPx : 0);
+  }
+  return (int16_t)w;
+}
+
+void textReader(int16_t x, int16_t y, const String &s, uint8_t size,
+                uint8_t family, int16_t letterExtraPx,
+                int16_t wordExtraPx, bool bold) {
+  if (size == 0) size = 1;
+  if (family == 0) {
+    textSpaced(x, y, s, size, letterExtraPx, wordExtraPx, bold);
+    return;
+  }
+  using namespace readerfont;
+  const uint8_t *adv = readerAdvances(family);
+  uint8_t grey = fgGrey();
+  // Output glyph box: base 18x21 scaled like the advances.
+  int16_t outW = (size <= 1) ? kBoxW / 2 : (size >= 3) ? kBoxW * 3 / 2 : kBoxW;
+  int16_t outH = (size <= 1) ? kBoxH / 2 : (size >= 3) ? kBoxH * 3 / 2 : kBoxH;
+  int16_t cx = x;
+  size_t i = 0;
+  while (i < s.length()) {
+    uint32_t cp = nextCodepoint(s, i);
+    if (cp == '\n') {
+      cx = x;
+      y += outH + 4;
+      continue;
+    }
+    int idx = readerGlyphIndex(cp);
+    const uint8_t *bmp = readerBitmap(family, idx);
+    for (int16_t oy = 0; oy < outH; oy++) {
+      int sy = (int)oy * kBoxH / outH;
+      for (int16_t ox = 0; ox < outW; ox++) {
+        int sx = (int)ox * kBoxW / outW;
+        if (bmp[sy * kRowBytes + sx / 8] & (0x80 >> (sx % 8))) {
+          setPixel(cx + ox, y + oy, grey);
+          if (bold) setPixel(cx + ox + 1, y + oy, grey);
+        }
+      }
+    }
+    cx += scaledAdvance(adv[idx], size) + letterExtraPx +
+          (cp == ' ' ? wordExtraPx : 0);
   }
 }
 

@@ -14,9 +14,11 @@
 //      above and POSTs the raw bytes — see book_upload.cpp).
 //   2. The EPUB's embedded cover image, extracted + decoded
 //      on-device the first time the book is listed/opened and
-//      cached as the same .raw. JPEG decodes (TJpg_Decoder);
-//      PNG / other formats do not decode on-device yet and keep
-//      the placeholder until a picture is chosen. PDF first-page
+//      cached as the same .raw. JPEG (TJpg_Decoder) and PNG
+//      (PNGdec; greyscale/RGB/RGBA/palette, alpha over white)
+//      decode on-device; interlaced or 16-bit PNGs and other
+//      formats keep the placeholder until a picture is chosen.
+//      PDF first-page
 //      covers are not rendered (no PDF rasteriser) — choose a
 //      picture for PDFs.
 //   3. The grayscale initials placeholder (reader.cpp).
@@ -60,9 +62,10 @@ void coverDeleteFiles(const String &bookFilename);
 bool coverDraw(int16_t x, int16_t y, int16_t w, int16_t h,
                const String &bookFilename);
 
-// Decode an embedded cover image (JPEG) centre-cropped, dithered
-// to 16 greys, and cache it as the book's .raw. False for PNG /
-// other formats, corrupt data, or oversize images — caller marks
+// Decode an embedded cover image (JPEG or PNG) centre-cropped,
+// dithered to 16 greys, and cache it as the book's .raw. False
+// for other formats, interlaced/16-bit PNG, corrupt data, or
+// oversize images — caller marks
 // none and the placeholder / chosen-picture path still works.
 bool coverSaveFromImage(const String &bookFilename, const uint8_t *data,
                         size_t len);

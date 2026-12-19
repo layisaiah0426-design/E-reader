@@ -11,6 +11,8 @@
 #include <SD.h>
 #include <FS.h>
 #include <ArduinoJson.h>
+#include <esp_idf_version.h>
+#include <nvs.h>
 
 namespace eink {
 namespace Store {
@@ -63,7 +65,7 @@ String loadJson(const char *key, const String &def) {
   return prefs.getString(key, def);
 }
 
-bool saveSettings(const Settings &s) {
+String settingsJson(const Settings &s) {
   JsonDocument doc;
   doc["fontSize"] = s.fontSize;
   doc["readerScrollMode"] = s.readerScrollMode;
@@ -88,9 +90,14 @@ bool saveSettings(const Settings &s) {
   doc["libraryFilter"] = s.libraryFilter;
   doc["readerDyslexiaPreset"] = s.readerDyslexiaPreset;
   doc["readerRuler"] = s.readerRuler;
+  doc["readerFontFamily"] = s.readerFontFamily;
   String out;
   serializeJson(doc, out);
-  return saveJson("settings", out);
+  return out;
+}
+
+bool saveSettings(const Settings &s) {
+  return saveJson("settings", settingsJson(s));
 }
 
 Settings loadSettings() {
@@ -123,19 +130,83 @@ Settings loadSettings() {
   s.libraryFilter = doc["libraryFilter"] | 0;
   s.readerDyslexiaPreset = doc["readerDyslexiaPreset"] | false;
   s.readerRuler = doc["readerRuler"] | false;
+  s.readerFontFamily = doc["readerFontFamily"] | 0;
+  if (s.readerFontFamily > 2) s.readerFontFamily = 0;
   return s;
 }
 
+// NVS keys are capped at 15 chars: "habitYYYY-MM-DD" is exactly
+// 15. (The old "habit_YYYY-MM-DD" was 16 and silently never
+// saved; load falls back to it just in case.)
+String habitKey(const String &dateKeyStr) { return "habit" + dateKeyStr; }
+
 bool saveHabitDay(const String &dateKeyStr, uint8_t bits) {
   if (!beginPrefs()) return false;
-  String key = "habit_" + dateKeyStr;
-  return prefs.putUChar(key.c_str(), bits) > 0;
+  return prefs.putUChar(habitKey(dateKeyStr).c_str(), bits) > 0;
 }
 
 uint8_t loadHabitDay(const String &dateKeyStr) {
   if (!beginPrefs()) return 0;
-  String key = "habit_" + dateKeyStr;
-  return prefs.getUChar(key.c_str(), 0);
+  uint8_t bits = prefs.getUChar(habitKey(dateKeyStr).c_str(), 0);
+  if (bits == 0)
+    bits = prefs.getUChar(("habit_" + dateKeyStr).c_str(), 0);
+  return bits;
+}
+
+namespace {
+// NVS entry iteration: IDF 5 changed find/next to esp_err_t
+// out-param style; IDF 4.4 (lite env) returns the iterator.
+nvs_iterator_t nvsFind(nvs_type_t type) {
+  nvs_iterator_t it = nullptr;
+#if ESP_IDF_VERSION_MAJOR >= 5
+  if (nvs_entry_find("nvs", "eink", type, &it) != ESP_OK) return nullptr;
+#else
+  it = nvs_entry_find("nvs", "eink", type);
+#endif
+  return it;
+}
+nvs_iterator_t nvsNext(nvs_iterator_t it) {
+#if ESP_IDF_VERSION_MAJOR >= 5
+  return nvs_entry_next(&it) == ESP_OK ? it : nullptr;
+#else
+  return nvs_entry_next(it);
+#endif
+}
+}  // namespace
+
+std::vector<HabitDay> habitDays() {
+  std::vector<HabitDay> days;
+  if (!beginPrefs()) return days;
+  nvs_iterator_t it = nvsFind(NVS_TYPE_U8);
+  while (it != nullptr) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    String key = info.key;  // copy before advancing the iterator
+    it = nvsNext(it);
+    if (key.startsWith("habit") && key.length() == 15) {
+      HabitDay d;
+      d.date = key.substring(5);
+      d.bits = prefs.getUChar(key.c_str(), 0);
+      if (d.bits != 0) days.push_back(d);
+    }
+  }
+  return days;
+}
+
+std::vector<std::pair<String, String>> nvsStringEntries(
+    const String &prefix) {
+  std::vector<std::pair<String, String>> out;
+  if (!beginPrefs()) return out;
+  nvs_iterator_t it = nvsFind(NVS_TYPE_STR);
+  while (it != nullptr) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    String key = info.key;
+    it = nvsNext(it);
+    if (key.startsWith(prefix))
+      out.push_back({key, prefs.getString(key.c_str(), "")});
+  }
+  return out;
 }
 
 int habitStreak(const String &dateKeyStr, uint8_t habitBit, int maxDays) {

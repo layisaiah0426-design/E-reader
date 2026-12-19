@@ -8,6 +8,7 @@
 //
 
 #include <Arduino.h>
+#include <utility>
 #include <vector>
 #include "types.h"
 
@@ -23,6 +24,13 @@ String loadJson(const char *key, const String &def = "");
 // Settings (general + per-app).
 bool saveSettings(const Settings &s);
 Settings loadSettings();
+String settingsJson(const Settings &s);  // serialised form (backup)
+
+// All NVS string entries whose key starts with prefix, as
+// (key, value) pairs. Used by backup to export reading progress
+// (keys are hashed, see reader.cpp progressKey).
+std::vector<std::pair<String, String>> nvsStringEntries(
+    const String &prefix);
 
 // Habits: one bitmask per date key "YYYY-MM-DD".
 bool saveHabitDay(const String &dateKeyStr, uint8_t bits);
@@ -30,6 +38,9 @@ uint8_t loadHabitDay(const String &dateKeyStr);
 // Streak: consecutive days (ending on dateKeyStr, or today) where
 // the given habit bit was set.
 int habitStreak(const String &dateKeyStr, uint8_t habitBit, int maxDays = 365);
+// Every stored habit day (backup export).
+struct HabitDay { String date; uint8_t bits = 0; };
+std::vector<HabitDay> habitDays();
 
 // Capture queue: notes typed on the device, waiting for Notion sync.
 bool queueCapture(const CaptureNote &note);

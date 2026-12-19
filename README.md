@@ -175,6 +175,32 @@ have no text to extract and show a clear message instead of blank
 pages; PDFs with custom-encoded fonts may extract garbled text;
 encrypted / password-protected PDFs are refused (no decryption).
 
+## Backup & restore
+
+Also on the Upload books page (same QR + PIN; **Settings ->
+Backup / restore** and Reader per-app settings open that page):
+
+- **Download backup** saves one ZIP (`eink-backup.zip`) with your
+  library metadata, shelves, saved words, reading stats,
+  bookmarks/highlights, reading progress, settings, FSRS
+  flashcard state, habits and queued Capture notes. Tick
+  **Include books + covers** to also pack the book files and
+  cover pictures; by default no book files are included, so the
+  backup stays small. It is a plain ZIP (stored entries) — you
+  can open it on a computer to check what is inside.
+- **Restore**: choose a backup ZIP on the page. The device
+  validates the whole file first (ZIP structure, checksum of
+  every entry, backup format/version, expected file list, JSON
+  parses) and shows a summary; **nothing is applied until you
+  tap Apply restore**. Applying stages files on the card and
+  renames them into place, then writes settings/progress/
+  habits, so a corrupt or wrong file changes nothing. A backup
+  without books keeps the book files already on the card; a
+  backup with books overwrites same-name books/covers.
+- Backups are capped at 512 MB on restore. Keep the ZIP somewhere
+  safe (phone/computer) — it is not encrypted, and it does not
+  contain WiFi passwords.
+
 ## Software update (OTA)
 
 **Settings -> Software update** shows the installed version
@@ -241,7 +267,9 @@ allows:
   today, streak days), list view or cover-grid view with **real
   covers**: a picture you choose on the Upload page wins; else an
   EPUB's embedded cover is extracted and decoded on-device
-  (**JPEG only** — PNG covers are not decoded yet) the first time
+  (**JPEG and PNG** — PNG greyscale/RGB/RGBA/palette with alpha
+  over white; interlaced or 16-bit PNGs keep the placeholder)
+  the first time
   the book is listed/opened and cached in `/books/.covers/`
   (180x270 raw 4bpp, 16 greys, 24,300 bytes per cover); else a
   grayscale initials placeholder. PDF first-page covers are not
@@ -261,20 +289,25 @@ allows:
   Look up word (small built-in offline dictionary with original
   definitions; unknown words save to a Saved words list for later),
   Appearance (Aa), Book details, Library.
-- **Appearance**: font size, line spacing, margins, justification,
-  theme (white / light grey / dark inverted), page-turn flash,
-  page or endless-scroll mode, reading goal — persisted, applied
-  live, also in Reader per-app settings.
+- **Appearance**: font size, **font family — Sans (classic 5x7),
+  Serif, or Mono** (proportional DejaVu-derived bitmaps, see
+  below; lines re-wrap to the font's real pixel widths, place
+  kept), line spacing, margins, justification, theme (white /
+  light grey / dark inverted), page-turn flash, page or
+  endless-scroll mode, reading goal — persisted, applied live,
+  also in Reader per-app settings. Serif/Mono cover ASCII +
+  Latin-1 + common punctuation (curly quotes, dashes, ellipsis);
+  other characters show as `?`.
 - **Dyslexia-friendly preset** (Aa settings, one tap): wider
   letter + word spacing, bold glyphs, wide line spacing, wide
   margins, left-aligned (no justification), and a **reading
   ruler** — a grey band + underline on the current line; tap
   right/left (or swipe) moves the ruler line by line, and at the
   page edge the next tap turns the page. Individual Aa rows stay
-  adjustable after turning it on. Font limit, honestly: the
-  built-in 5x7 bitmap font cannot change shape — the preset
-  widens spacing and thickens glyphs by 1px, it is not a
-  dyslexia-specific typeface.
+  adjustable after turning it on, and it works in every font
+  family. Honest limit: none of the three fonts is a
+  dyslexia-specific typeface — the preset is spacing, weight
+  and the ruler.
 - Library metadata, shelves, saved words and daily stats persist
   in `/books/.library.json`; bookmarks/highlights per book in
   `/books/.annotations/` (NVS fallback for both).
@@ -376,6 +409,9 @@ e-ink-firmware/
     hw.h / hw.cpp            board layer: epdiy display, GT911 touch,
                              PCA9535 button, BQ27220, RTC, SD, backlight
     font5x7.c               vendored 5x7 font (Adafruit GFX, BSD)
+    reader_fonts.h          GENERATED Serif/Mono Reader bitmaps
+                            (DejaVu-derived; see tools/ + license
+                            notice in the header)
     data.h / data.cpp        hosted-JSON structs + parsing + fetch
     ui.h / ui.cpp            display abstraction: real 540x960 4bpp
                              framebuffer rendering + test pattern
@@ -402,8 +438,12 @@ e-ink-firmware/
                              (QR code + session PIN on screen,
                              drag-and-drop page, cover pictures)
     book_cover.h / .cpp      book covers: /books/.covers/*.raw
-                             (180x270 4bpp), embedded EPUB JPEG
-                             decode, chosen-picture storage
+                             (180x270 4bpp), embedded EPUB JPEG +
+                             PNG decode, chosen-picture storage
+    backup.h / .cpp          backup/restore ZIP: plan, stream,
+                             validate (CRC + whitelist), apply
+    backup_logic.h           pure ZIP stored-entry encode/decode
+                             + CRC32 (host-tested)
     cover_logic.h            pure cover math (pack/crop/stem,
                              host-tested)
     ota_update.h / .cpp      Settings -> Software update: manifest
@@ -418,6 +458,8 @@ e-ink-firmware/
   tools/
     make_sleep_photo.py      photo -> data/sleep-photo.raw (540x960
                              4bpp, 16-grey FS dither) for the SD card
+    make_reader_fonts.py     DejaVu Serif/Mono TTFs ->
+                             src/reader_fonts.h bitmaps
   data/
     README.md                how the sleep photo file works
     sleep-photo.raw          processed Isaiah + Shelby snow photo —
@@ -428,12 +470,12 @@ e-ink-firmware/
 ## Status — what is implemented vs TODO
 
 **Compiles: both envs YES (2026-12-19).** `pio run -e esp32-s3`
-(no epdiy, logic build) succeeds: `firmware.bin` 1,628,528 bytes;
-RAM 18.7% (61,120 / 327,680), Flash 24.2% (1,588,986 / 6,553,600,
+(no epdiy, logic build) succeeds: `firmware.bin` 1,722,416 bytes;
+RAM 18.7% (61,200 / 327,680), Flash 25.7% (1,681,026 / 6,553,600,
 default_16MB partitions). `pio run -e esp32-s3-lite` (the device
 build, espressif32 6.5.0 / Arduino core 2.0.14 + epdiy) also
-succeeds: `firmware.bin` 1,365,968 bytes; RAM 17.4%
-(57,072 / 327,680), Flash 20.8% (1,365,601 / 6,553,600). Two
+succeeds: `firmware.bin` 1,459,296 bytes; RAM 17.4%
+(57,144 / 327,680), Flash 22.3% (1,458,929 / 6,553,600). Two
 device-build fixes were needed: epdiy is pinned to **2.0.0**
 (2.1.3/master need ESP-IDF 5's `driver/i2c_master.h`, absent in
 core 2.0.14), and the lite env compiles project code as
@@ -499,11 +541,13 @@ Implemented:
   choose; list + delete on the web page; server runs only while
   the Upload screen is open, Reader re-scans on exit (no reboot).
   Real covers (chosen picture per book / for the next upload,
-  preview + remove on the page; embedded EPUB JPEG covers
-  decoded on-device via TJpg_Decoder and cached in
-  `/books/.covers/`; PNG embedded covers not decoded) and a
-  dyslexia-friendly Aa preset + reading ruler (see Reader
-  section above).
+  preview + remove on the page; embedded EPUB JPEG covers via
+  TJpg_Decoder and PNG covers via PNGdec decoded on-device and
+  cached in `/books/.covers/`; interlaced/16-bit PNG keeps the
+  placeholder), font families (Sans/Serif/Mono, width-wrapped),
+  a dyslexia-friendly Aa preset + reading ruler, and
+  **backup/restore** ZIP download + validated two-step restore
+  on the same PIN-protected page (see sections above).
   A random 4-digit PIN shown on the Upload screen (new each
   session) must be entered once on the page; upload/list/delete
   without it are refused (403, nothing written/deleted), 10 wrong

@@ -60,6 +60,19 @@ void greyImage(int16_t x, int16_t y, int16_t w, int16_t h,
 void textSpaced(int16_t x, int16_t y, const String &s, uint8_t size,
                 int16_t letterExtraPx, int16_t wordExtraPx,
                 bool bold = false);
+// Reader body text in a chosen font family: 0 = Sans (classic
+// 5x7), 1 = Serif, 2 = Mono (src/reader_fonts.h, DejaVu-derived
+// bitmaps with per-glyph advances). UTF-8 aware: Latin-1 plus
+// common punctuation render properly, anything else shows '?'.
+// letter/word extra spacing match textSpaced (dyslexia preset).
+void textReader(int16_t x, int16_t y, const String &s, uint8_t size,
+                uint8_t family, int16_t letterExtraPx = 0,
+                int16_t wordExtraPx = 0, bool bold = false);
+// Pixel width of s in a Reader font family (for width-based
+// line wrapping in reader.cpp). Includes extra spacing.
+int16_t readerTextWidth(const String &s, uint8_t size, uint8_t family,
+                        int16_t letterExtraPx = 0,
+                        int16_t wordExtraPx = 0);
 // Inverted drawing (white-on-black) for the Reader dark theme.
 // Affects text/rect/line/circle until setInverted(false); callers
 // must reset it before returning so other screens stay normal.
