@@ -5,11 +5,38 @@
 // on first boot, or locally here for testing only — do not commit
 // real passwords.
 //
+// Board: LILYGO T5 E-Paper S3 Pro Lite [K273]. Verified 2026-12-19:
+// the Lite shares the Pro schematic (TPS65185 + PCA9535 + BQ25896/
+// BQ27220 + GT911 + PCF8563), LoRa/GPS not fitted. Pins below are
+// from Xinyuan-LilyGO/T5S3-4.7-e-paper-PRO docs/pin_define.md and
+// docs/pinmap.md (branch H752-01). The Lite wiki pin table
+// (74HCT4094, io21 button, SD 16/15/11/42, I2C 18/17) is the basic
+// T5-4.7 S3 dev board and does NOT apply to this device.
+//
 
 #include <Arduino.h>
 
+// Build with the display driver (epdiy) or without it. The
+// esp32-s3-lite PlatformIO env sets this to 1; the default env
+// leaves it 0 so the app compiles/runs without the driver present.
+#ifndef EINK_USE_EPDIY
+#define EINK_USE_EPDIY 0
+#endif
+
+// Portrait orientation: 1 = panel rotated so UI top is at panel
+// x=959 edge, 0 = the opposite. UNVERIFIED without hardware: if the
+// first-boot test pattern (hold BOOT at power-on) is upside down,
+// flip this one define — touch mapping flips with it.
+#ifndef EINK_ROTATION
+#define EINK_ROTATION 1
+#endif
+
 // ---------------------------------------------------------------- display
-// 4.7" ED047TC1, 540 x 960, 16 grey levels
+// 4.7" ED047TC1, 540 x 960 portrait (960 x 540 native), 16 grey,
+// parallel bus driven by epdiy (epd_board_v7). GxEPD2 cannot drive
+// this panel. E-ink data D0-D7 = GPIO 5,6,7,15,16,17,18,8;
+// CKV=48 STH=41 LEH=42 STV=45 CKH=4 (owned by epdiy, listed for
+// reference only — do not drive these from app code).
 static const uint16_t DISPLAY_WIDTH  = 540;
 static const uint16_t DISPLAY_HEIGHT = 960;
 static const uint8_t  GREY_LEVELS    = 16;
@@ -18,14 +45,23 @@ static const uint8_t  GREY_LEVELS    = 16;
 // leaves ghosting and can cause irreversible damage.
 static const uint8_t FULL_REFRESH_EVERY_N_TURNS = 4;
 
+// ---------------------------------------------------------------- I2C bus
+// One shared bus: GT911 0x5D, PCF8563 0x51, BQ27220 0x55,
+// TPS65185 0x68, BQ25896 0x6B, PCA9535 0x20.
+static const uint8_t PIN_I2C_SDA = 39;
+static const uint8_t PIN_I2C_SCL = 40;
+static const uint8_t PIN_PCA9535_INT = 38;
+static const uint8_t PIN_RTC_IRQ = 2;
+
 // ---------------------------------------------------------------- buttons
-// Lite buttons (LilyGo wiki): RST + SIR_io0 + io21.
-// RST and BOOT/io0 are NOT daily buttons (reset / flashing only).
-static const uint8_t PIN_BUTTON_IO21 = 21;  // user button: warm backlight on/off
+// RST (EN) + BOOT (GPIO0, download mode) + on-board function button
+// S3 on PCA9535 IO1_2. There is NO io21 button on this board:
+// GPIO21 is SD MISO. The function button is the backlight button
+// (locked design "io21 = backlight" maps to this physical button).
 static const uint8_t PIN_BUTTON_BOOT = 0;   // BOOT / io0 — download mode only
 
 // Capacitive Home circle below the screen — reported by the GT911
-// touch controller, not a GPIO. See e-ink-display.ino touch handling.
+// touch controller as a point below the panel, not a GPIO.
 static const uint16_t HOME_CIRCLE_CENTER_X = 270;
 static const uint16_t HOME_CIRCLE_CENTER_Y = 985;  // below the 960px panel, in bezel
 static const uint16_t HOME_CIRCLE_RADIUS   = 28;
@@ -34,14 +70,22 @@ static const uint16_t HOME_CIRCLE_RADIUS   = 28;
 // Press = sleep to photo + time/date. No auto timeout (see DESIGN.md).
 
 // ---------------------------------------------------------------- backlight
-static const uint8_t PIN_BACKLIGHT_EN = 11;  // BL_EN on the Pro/Lite boards
+// BL_EN (GPIO11) drives the PT4103B23F LED boost EN; PWM <= 1 kHz,
+// 0% = off, 100% = full current (pinmap.md). Warm front light.
+static const uint8_t PIN_BACKLIGHT_EN = 11;
 static const uint8_t BACKLIGHT_DEFAULT_BRIGHTNESS = 128;  // 0-255
 
-// ---------------------------------------------------------------- touch / SD
-// GT911 capacitive touch, I2C, 0x5D (see LilyGo-EPD47 touch example).
+// ---------------------------------------------------------------- touch
+static const uint8_t PIN_TOUCH_ADDR = 0x5D;  // GT911, INT low at reset
+static const uint8_t PIN_TOUCH_INT  = 3;
+static const uint8_t PIN_TOUCH_RST  = 9;
+
+// ---------------------------------------------------------------- SD card
 // TF / microSD slot — books live on the card, in /books/.
-// SD CS pin is board-defined in the LilyGo library; do not hard-code
-// it here without checking the Lite pinmap.
+static const uint8_t PIN_SD_SCLK = 14;
+static const uint8_t PIN_SD_MOSI = 13;
+static const uint8_t PIN_SD_MISO = 21;
+static const uint8_t PIN_SD_CS   = 12;
 static const char BOOKS_DIR[] = "/books";
 
 // ---------------------------------------------------------------- WiFi

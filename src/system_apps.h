@@ -44,7 +44,9 @@ bool captureTap(int16_t x, int16_t y, const String &createdIso);
 String captureCurrentText();
 
 // General Settings app: every row is tappable and cycles/changes
-// its value; changes persist via Store::saveSettings.
+// its value; changes persist via Store::saveSettings. Reader
+// appearance/library rows live in per-app Reader settings below
+// (general keeps font size, reader mode and Upload books).
 void settingsDraw(Settings &s, const String &timeStr,
                   uint8_t batteryPct, bool wifiConnected);
 // Returns 0 = nothing, 1 = a setting changed (and was saved),
@@ -52,7 +54,10 @@ void settingsDraw(Settings &s, const String &timeStr,
 int settingsTap(int16_t x, int16_t y, Settings &s);
 
 // Per-app settings: draws only the settings relevant to one app.
-//   Reader: font size + scroll mode + Upload books (action row)
+//   Reader: font size, reader mode, line spacing, margins,
+//     justify text, reader theme, page turn, reading goal,
+//     library view, library sort, library filter, and
+//     Upload books (action row) -- 12 rows
 //   Timer: flash on done
 //   News: summaries
 //   Flashcards: mode (FSRS / Shuffle / In Order), daily goal,

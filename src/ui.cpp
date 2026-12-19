@@ -1,21 +1,106 @@
 //
 // ui.cpp — display abstraction implementation.
 //
-// CURRENT STATE: Serial logging stubs. The GxEPD2 display object is
-// intentionally not wired here — the Lite pinmap must be confirmed on
-// first bring-up (see README.md). When it is confirmed, replace each
-// Serial.println body with the matching display.* call; the app
-// screens that call Ui:: do not change. Layout math (wrap, widths)
-// in this file is real and shared by all screens.
+// Real framebuffer rendering (2026-12-19 bring-up): every primitive
+// draws into a portrait 540x960 4bpp framebuffer in PSRAM
+// (nibble = grey level, 0 = black, 15 = white); Ui::refresh() hands
+// it to Hw::pushFrame(), which rotates it into the ED047TC1's
+// native 960x540 frame and refreshes via epdiy when built with
+// EINK_USE_EPDIY=1 (esp32-s3-lite env). Text uses the vendored
+// classic 5x7 font (src/font5x7.c, Adafruit GFX, BSD) scaled by
+// size, matching the layout metrics the screens were built with
+// (charWidth = 6*size, line height 8*size+4).
 //
 
 #include "ui.h"
+#include "hw.h"
+
+#include <esp_heap_caps.h>
+#include <string.h>
+
+extern "C" const unsigned char eink_font5x7[];
 
 namespace eink {
 namespace Ui {
+namespace {
+
+uint8_t *g_fb = nullptr;  // 540*960/2 = 259200 bytes
+const uint8_t GREY_BLACK = 0;
+const uint8_t GREY_WHITE = 15;
+bool g_inverted = false;  // Reader dark theme (white-on-black)
+uint8_t fgGrey() { return g_inverted ? GREY_WHITE : GREY_BLACK; }
+
+bool ensureFb() {
+  if (g_fb) return true;
+  size_t bytes = (size_t)W * H / 2;
+  g_fb = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+  if (!g_fb) g_fb = (uint8_t *)malloc(bytes);
+  if (g_fb) memset(g_fb, 0xFF, bytes);
+  return g_fb != nullptr;
+}
+
+void setPixel(int16_t x, int16_t y, uint8_t grey) {
+  if (x < 0 || x >= (int16_t)W || y < 0 || y >= (int16_t)H) return;
+  if (!ensureFb()) return;
+  uint32_t idx = (uint32_t)y * W + x;
+  if (idx & 1) {
+    g_fb[idx / 2] = (g_fb[idx / 2] & 0xF0) | (grey & 0x0F);
+  } else {
+    g_fb[idx / 2] = (g_fb[idx / 2] & 0x0F) | ((grey & 0x0F) << 4);
+  }
+}
+
+void fillRectGrey(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t grey) {
+  for (int16_t yy = y; yy < y + h; yy++) {
+    for (int16_t xx = x; xx < x + w; xx++) setPixel(xx, yy, grey);
+  }
+}
+
+void drawText(int16_t x, int16_t y, const String &s, uint8_t size, bool bold,
+              uint8_t grey) {
+  if (size == 0) size = 1;
+  int16_t cx = x;
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '\n') {
+      cx = x;
+      y += 8 * size + 4;
+      continue;
+    }
+    const unsigned char *glyph = &eink_font5x7[(size_t)c * 5];
+    for (int col = 0; col < 5; col++) {
+      uint8_t bits = glyph[col];
+      for (int row = 0; row < 7; row++) {
+        if (!(bits & (1 << row))) continue;
+        fillRectGrey(cx + col * size, y + row * size, size, size, grey);
+        if (bold) {
+          fillRectGrey(cx + col * size + 1, y + row * size, size, size, grey);
+        }
+      }
+    }
+    cx += 6 * size;
+  }
+}
+
+void drawLineGrey(int16_t x1, int16_t y1, int16_t x2, int16_t y2,
+                  uint8_t grey) {
+  int16_t dx = abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
+  int16_t dy = -abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+  int16_t err = dx + dy;
+  for (;;) {
+    setPixel(x1, y1, grey);
+    if (x1 == x2 && y1 == y2) break;
+    int16_t e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x1 += sx; }
+    if (e2 <= dx) { err += dx; y1 += sy; }
+  }
+}
+
+}  // namespace
+
+void begin() { ensureFb(); }
 
 int16_t charWidth(uint8_t size) {
-  // Rough monospace-ish estimate: 6px per size unit at size 1.
   return 6 * (size == 0 ? 1 : size);
 }
 
@@ -32,9 +117,8 @@ int wrapLines(const String &s, int16_t w, uint8_t size, String *outLines, int ma
       outLines[count++] = s.substring(start);
       break;
     }
-    // Break at the last space before the limit.
     int br = s.lastIndexOf(' ', end);
-    if (br <= start) br = end;  // long word: hard break
+    if (br <= start) br = end;
     outLines[count++] = s.substring(start, br);
     start = br + 1;
     while (start < len && s[start] == ' ') start++;
@@ -43,21 +127,28 @@ int wrapLines(const String &s, int16_t w, uint8_t size, String *outLines, int ma
 }
 
 void clear() {
-  Serial.println("[ui] clear");
+  if (ensureFb()) memset(g_fb, 0xFF, (size_t)W * H / 2);
 }
 
 void refresh(bool full) {
-  Serial.print("[ui] refresh ");
-  Serial.println(full ? "(full)" : "(partial)");
+  if (!ensureFb()) return;
+  Hw::pushFrame(g_fb, full);
+}
+
+void setInverted(bool inverted) { g_inverted = inverted; }
+bool inverted() { return g_inverted; }
+
+void greyRect(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t level) {
+  if (level > 15) level = 15;
+  fillRectGrey(x, y, w, h, level);
 }
 
 void text(int16_t x, int16_t y, const String &s, uint8_t size, bool bold) {
-  Serial.print("[ui] text(");
-  Serial.print(x); Serial.print(","); Serial.print(y);
-  Serial.print(",\""); Serial.print(s);
-  Serial.print("\",size="); Serial.print(size);
-  Serial.print(bold ? ",bold)" : ")");
-  Serial.println();
+  drawText(x, y, s, size, bold, fgGrey());
+}
+
+void textWhite(int16_t x, int16_t y, const String &s, uint8_t size, bool bold) {
+  drawText(x, y, s, size, bold, GREY_WHITE);
 }
 
 void textCentered(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size, bool bold) {
@@ -76,41 +167,45 @@ int textWrapped(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size, 
 }
 
 void rect(int16_t x, int16_t y, int16_t w, int16_t h, bool filled) {
-  Serial.print("[ui] rect(");
-  Serial.print(x); Serial.print(","); Serial.print(y);
-  Serial.print(","); Serial.print(w); Serial.print("x"); Serial.print(h);
-  Serial.println(filled ? ",filled)" : ")");
+  if (filled) {
+    fillRectGrey(x, y, w, h, fgGrey());
+    return;
+  }
+  hline(x, y, w);
+  hline(x, y + h - 1, w);
+  line(x, y, x, y + h - 1);
+  line(x + w - 1, y, x + w - 1, y + h - 1);
 }
 
 void filledRect(int16_t x, int16_t y, int16_t w, int16_t h, bool black) {
-  // Real display: fillRect(x, y, w, h, black ? GxEPD_BLACK : GxEPD_WHITE).
-  Serial.print("[ui] filledRect(");
-  Serial.print(x); Serial.print(","); Serial.print(y);
-  Serial.print(","); Serial.print(w); Serial.print("x"); Serial.print(h);
-  Serial.println(black ? ",black)" : ",white)");
+  fillRectGrey(x, y, w, h, (black != g_inverted) ? GREY_BLACK : GREY_WHITE);
 }
 
 void line(int16_t x1, int16_t y1, int16_t x2, int16_t y2) {
-  Serial.print("[ui] line(");
-  Serial.print(x1); Serial.print(","); Serial.print(y1);
-  Serial.print(" -> "); Serial.print(x2); Serial.print(","); Serial.print(y2);
-  Serial.println(")");
+  drawLineGrey(x1, y1, x2, y2, fgGrey());
 }
 
-void hline(int16_t x, int16_t y, int16_t w) { line(x, y, x + w, y); }
+void hline(int16_t x, int16_t y, int16_t w) { line(x, y, x + w - 1, y); }
 
 void circle(int16_t x, int16_t y, int16_t r, bool filled) {
-  Serial.print("[ui] circle(");
-  Serial.print(x); Serial.print(","); Serial.print(y);
-  Serial.print(",r="); Serial.print(r);
-  Serial.println(filled ? ",filled)" : ")");
+  for (int16_t yy = y - r; yy <= y + r; yy++) {
+    for (int16_t xx = x - r; xx <= x + r; xx++) {
+      int32_t d2 = (int32_t)(xx - x) * (xx - x) + (int32_t)(yy - y) * (yy - y);
+      if (filled ? (d2 <= (int32_t)r * r)
+                 : (d2 <= (int32_t)r * r && d2 >= (int32_t)(r - 1) * (r - 1))) {
+        setPixel(xx, yy, fgGrey());
+      }
+    }
+  }
 }
 
 void progressBar(int16_t x, int16_t y, int16_t w, int16_t h, float frac) {
   if (frac < 0) frac = 0;
   if (frac > 1) frac = 1;
   rect(x, y, w, h, false);
-  rect(x, y, (int16_t)(w * frac), h, true);
+  if (w > 2 && h > 2) {
+    fillRectGrey(x + 1, y + 1, (int16_t)((w - 2) * frac), h - 2, fgGrey());
+  }
 }
 
 void statusBar(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
@@ -128,14 +223,23 @@ void tile(int16_t x, int16_t y, int16_t w, int16_t h, const String &title, const
 
 void button(int16_t x, int16_t y, int16_t w, int16_t h, const String &label, bool selected) {
   rect(x, y, w, h, selected);
-  textCentered(x, y + h / 2 - 8, w, label, 2, selected);
+  int16_t tw = label.length() * charWidth(2);
+  int16_t tx = x + (w - tw) / 2;
+  if (tx < x) tx = x;
+  if (selected && !g_inverted) {
+    textWhite(tx, y + h / 2 - 8, label, 2, true);
+  } else if (selected) {
+    drawText(tx, y + h / 2 - 8, label, 2, true, GREY_BLACK);
+  } else {
+    text(tx, y + h / 2 - 8, label, 2, false);
+  }
 }
 
 void checkbox(int16_t x, int16_t y, const String &label, bool checked) {
   rect(x, y, 24, 24, checked);
   if (checked) {
-    line(x + 4, y + 12, x + 10, y + 19);
-    line(x + 10, y + 19, x + 21, y + 5);
+    drawLineGrey(x + 4, y + 12, x + 10, y + 19, GREY_WHITE);
+    drawLineGrey(x + 10, y + 19, x + 21, y + 5, GREY_WHITE);
   }
   text(x + 34, y + 4, label, 2);
 }
@@ -154,15 +258,33 @@ void toast(const String &msg) {
 }
 
 void flashBlack(uint32_t ms) {
-  // Timer Done signal: full black flash, then back. On real hardware
-  // this is a full-refresh black frame held for ms, then redraw.
-  Serial.print("[ui] flash black for ");
-  Serial.print(ms);
-  Serial.println(" ms");
-  rect(0, 0, W, H, true);
+  fillRectGrey(0, 0, W, H, GREY_BLACK);
   refresh(true);
   delay(ms);
   clear();
+}
+
+void drawTestPattern() {
+  clear();
+  rect(0, 0, W, H, false);
+  textCentered(0, 16, W, "TOP", 3, true);
+  textCentered(0, H - 48, W, "BOTTOM", 3, true);
+  text(12, H / 2, "LEFT", 2, true);
+  text(W - 12 - 5 * charWidth(2), H / 2, "RIGHT", 2, true);
+  textCentered(0, 90, W, "E-ink test pattern", 2, true);
+  textCentered(0, 120, W, "540x960 portrait", 2);
+  // Grey ramp: 16 bars.
+  for (int i = 0; i < 16; i++) {
+    fillRectGrey(20 + i * 31, 180, 28, 80, (uint8_t)i);
+  }
+  textCentered(0, 275, W, "grey 0 (black) to 15 (white)", 1);
+  circle(W / 2, 420, 90, false);
+  circle(W / 2, 420, 40, true);
+  textCentered(0, 545, W, "Tap corners + Home circle;", 2);
+  textCentered(0, 575, W, "raw touch coords print on Serial.", 2);
+  textCentered(0, 630, W, "If TOP is at the bottom,", 2);
+  textCentered(0, 660, W, "flip EINK_ROTATION in config.h.", 2);
+  refresh(true);
 }
 
 }  // namespace Ui

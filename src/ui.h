@@ -2,13 +2,10 @@
 //
 // ui.h — display abstraction for all app screens.
 //
-// Why this exists: the GxEPD2 display object is intentionally NOT wired
-// up yet — the Lite pinmap must be confirmed on first bring-up (see the
-// commented-out constructor in e-ink-display.ino and README.md). Every
-// app screen in this firmware draws through Ui:: so that no screen
-// invents its own display wiring. When the pinmap is confirmed, the
-// bodies in ui.cpp are swapped from Serial logging to real
-// display.* calls; no app screen needs to change.
+// Every app screen draws through Ui:: into a portrait 540x960 4bpp
+// framebuffer; Ui::refresh() pushes it to the panel via Hw::
+// (epdiy, parallel bus — GxEPD2 cannot drive the ED047TC1).
+// See src/hw.h for the board architecture and pin sources.
 //
 // Coordinates are in the 540x960 portrait panel. (0,0) is top-left.
 // Sizes: 1 = small, 2 = medium (default), 3 = large.
@@ -30,9 +27,11 @@ static const uint16_t CONTENT_Y    = STATUS_BAR_H;
 static const uint16_t CONTENT_H    = H - STATUS_BAR_H - NAV_BAR_H;
 
 // Primitives -------------------------------------------------------------
+void begin();                       // allocate the framebuffer
 void clear();                       // clear the panel (no refresh yet)
 void refresh(bool full = false);    // push the framebuffer; full = full refresh
 void text(int16_t x, int16_t y, const String &s, uint8_t size = 2, bool bold = false);
+void textWhite(int16_t x, int16_t y, const String &s, uint8_t size = 2, bool bold = false);  // on black
 void textCentered(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size = 2, bool bold = false);
 // Word-wrap into width w; returns the number of lines drawn.
 int textWrapped(int16_t x, int16_t y, int16_t w, const String &s, uint8_t size = 2, uint8_t lineH = 0);
@@ -40,6 +39,15 @@ void rect(int16_t x, int16_t y, int16_t w, int16_t h, bool filled = false);
 // Solid fill, black (default) or white. Used e.g. for QR modules
 // + quiet zone on the Upload screen.
 void filledRect(int16_t x, int16_t y, int16_t w, int16_t h, bool black = true);
+// Grey fill, level 0 = black .. 15 = white (panel has 16 grey
+// levels). Used for the Reader light-grey theme + cover placeholders.
+void greyRect(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t level);
+// Inverted drawing (white-on-black) for the Reader dark theme.
+// Affects text/rect/line/circle until setInverted(false); callers
+// must reset it before returning so other screens stay normal.
+// Real display: swap GxEPD_BLACK/GxEPD_WHITE foreground/background.
+void setInverted(bool inverted);
+bool inverted();
 void line(int16_t x1, int16_t y1, int16_t x2, int16_t y2);
 void hline(int16_t x, int16_t y, int16_t w);
 void circle(int16_t x, int16_t y, int16_t r, bool filled = false);
@@ -53,7 +61,8 @@ void checkbox(int16_t x, int16_t y, const String &label, bool checked);
 void header(const String &title);  // screen title under the status bar
 void footerHint(const String &hint);  // small hint at the bottom of the content area
 void toast(const String &msg);     // short centred message
-void flashBlack(uint32_t ms);      // full black flash (Timer Done signal)
+void flashBlack(uint32_t ms);
+void drawTestPattern();  // orientation/grey/touch bring-up screen      // full black flash (Timer Done signal)
 
 // Text helpers -----------------------------------------------------------
 // Approximate character width for a size, for layout math.

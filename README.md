@@ -5,9 +5,20 @@ device. The app layer is implemented — Calendar, Digest, News,
 Homework, Flashcards, Habits, Weather, Capture, Settings, Control
 Center, Spotify remote, all 9 games, Reader (TXT + EPUB incl. deflated
 entries + PDF text extraction),
-upload-your-own-books over local WiFi, and hotspot WiFi setup — but the **display is not wired up yet**
-(the GxEPD2 constructor is intentionally commented out pending the
-Lite pinmap confirmation), so this is **not yet install-ready**.
+upload-your-own-books over local WiFi, and hotspot WiFi setup.
+
+**Hardware bring-up (2026-12-19):** the Lite shares the Pro
+schematic (TPS65185 + PCA9535 + BQ25896/BQ27220 + GT911 + PCF8563,
+LoRa/GPS not fitted) — it is not the basic T5-4.7 S3, and the Lite
+wiki pin table copied from that board does not apply. The
+ED047TC1 is a parallel-bus panel, so GxEPD2 (SPI) was removed;
+display refresh now goes through **epdiy** (`epd_board_v7`) in
+`src/hw.*`, with real framebuffer rendering in `src/ui.*`, GT911
+touch, PCA9535 function button, BQ27220 battery, PCF8563 clock,
+board-pin SD, and BL_EN backlight PWM. The device build is the
+`esp32-s3-lite` PlatformIO env (see Flashing). It has **not yet
+been compiled against epdiy or tested on hardware** — the first
+device build needs internet to fetch the pinned platform + epdiy.
 See `docs/DESIGN.md` for the full locked design, and the Status
 section at the bottom of this file.
 
@@ -20,7 +31,8 @@ section at the bottom of this file.
 - Battery: 1500 mAh built-in, MagSafe + USB-C charging
 - Storage: TF / microSD slot (books live here)
 - Backlight: warm-toned front light
-- Buttons: RST, BOOT (GPIO 0 / io0), io21 (user button)
+- Buttons: RST, BOOT (GPIO 0 / io0), function button S3 (PCA9535 IO1_2;
+  there is no io21 button — GPIO21 is SD MISO)
 - Home: capacitive Home circle below the screen (not a physical click)
 - Power: side power button — off = Isaiah + Shelby snow photo + time/date
 
@@ -41,7 +53,7 @@ No GPS, no LoRa on the Lite. WiFi + BLE 5 only.
 - Power button: off shows the Isaiah + Shelby snow photo (with time/date)
   as a picture frame. **No auto timeout** — the screen stays on the last
   page (a book, etc.) because e-ink holds the image with no power.
-- Home circle (capacitive): Home. io21 button: warm backlight on/off.
+- Home circle (capacitive): Home. Function button: warm backlight on/off.
   RST / BOOT are not daily buttons.
 - Books: upload your own .epub/.txt/.pdf files yourself over local WiFi
   (Reader -> Upload books, see below), copy them straight onto the TF
@@ -54,21 +66,26 @@ No GPS, no LoRa on the Lite. WiFi + BLE 5 only.
 
 ```sh
 cd e-ink-firmware
-pio run --target upload
+pio run -e esp32-s3-lite --target upload   # THE DEVICE BUILD
+pio device monitor                          # 115200, watch bring-up logs
 ```
 
-`platformio.ini` is set up for `esp32-s3`, Arduino framework, with the
-LilyGo EPD47 / GxEPD2 / ArduinoJson libraries. See `platformio.ini` for
-the exact library versions.
+Two envs in `platformio.ini`: `esp32-s3-lite` is the device build
+(epdiy display driver, espressif32 6.5.0 / Arduino core 2.0.14 —
+the versions the official T5S3-4.7-e-paper-PRO repo builds with;
+first build downloads the platform + epdiy, so it needs internet).
+`esp32-s3` (default) builds the same code without epdiy for logic
+work — flashing it leaves the screen blank. Hold **BOOT** at
+power-on for the display test pattern (orientation/grey/touch).
 
 ### Arduino IDE
 
 1. Install the ESP32 board package (Espressif).
 2. Select board **ESP32S3 Dev Module**, USB CDC On Boot: Enabled.
-3. Install libraries: `GxEPD2`, `ArduinoJson`. (Button handling is
-   local, `src/button.h` — no Button2 library needed.)
-   Note: check the LilyGo wiki for the Lite before flashing — do not assume
-   the basic T5 board's Arduino-ESP32 core version constraint applies.
+3. Install libraries: `ArduinoJson` and epdiy
+   (https://github.com/vroland/epdiy), and define `EINK_USE_EPDIY=1`.
+   Use Arduino-ESP32 core **2.0.14** (official Pro/Lite repo version).
+   The basic T5 board's v2.0.5–v2.0.15 rule is for that other board.
 4. Open `e-ink-display/e-ink-display.ino`, set your WiFi in
    `src/config.h` (or use hotspot setup), and upload over USB-C.
 
@@ -130,6 +147,44 @@ text PDFs read like a TXT book, with the extracted text cached in
 have no text to extract and show a clear message instead of blank
 pages; PDFs with custom-encoded fonts may extract garbled text;
 encrypted / password-protected PDFs are refused (no decryption).
+
+## Reader — Apple Books-style library
+
+The Reader aims for the Apple Books feature set that e-ink hardware
+allows:
+
+- **Library**: Continue Reading card (progress bar, % + estimated
+  minutes left), reading-goal header (minutes today vs goal, pages
+  today, streak days), list view or cover-grid view. Covers are
+  grayscale placeholders with title initials — embedded EPUB cover
+  *metadata* is detected, but cover images are not decoded.
+- **Sort / filter / shelves**: sort by title, recently opened, or
+  recently added; filter All / Reading / Finished / Want to Read;
+  named shelves (collections) you create and assign books to from
+  each book's details page (tap `>` / `i`). Reading status is
+  per book and flips to Finished automatically at the end.
+- **In a book**: tap the middle of the page for the book menu —
+  Contents (EPUB NCX/nav table of contents, else chapter titles,
+  else detected headings, else even sections), Bookmarks (multiple
+  per book, tap to jump), Highlights & Notes (tap a line to
+  highlight its paragraph, optional note, export as `.txt` to
+  `/books`), Search in book (match count, snippets, prev/next),
+  Look up word (small built-in offline dictionary with original
+  definitions; unknown words save to a Saved words list for later),
+  Appearance (Aa), Book details, Library.
+- **Appearance**: font size, line spacing, margins, justification,
+  theme (white / light grey / dark inverted), page-turn flash,
+  page or endless-scroll mode, reading goal — persisted, applied
+  live, also in Reader per-app settings.
+- Library metadata, shelves, saved words and daily stats persist
+  in `/books/.library.json`; bookmarks/highlights per book in
+  `/books/.annotations/` (NVS fallback for both).
+
+Honest limits: no book store, no audiobooks (no speaker), no colour
+covers/highlights (grayscale panel), no cloud sync, highlights are
+whole-paragraph (precise text selection is impractical at e-ink
+refresh rates), and the offline dictionary is a small wordlist, not
+a full dictionary.
 
 ## Hosted-page JSON format
 
@@ -219,10 +274,12 @@ e-ink-firmware/
   src/
     config.h                 pins, WiFi placeholders, hosted URL, constants
     main.cpp                 PlatformIO entry point (includes the .ino)
-    button.h                 tiny tap-button handler (local, no Button2 lib)
+    hw.h / hw.cpp            board layer: epdiy display, GT911 touch,
+                             PCA9535 button, BQ27220, RTC, SD, backlight
+    font5x7.c               vendored 5x7 font (Adafruit GFX, BSD)
     data.h / data.cpp        hosted-JSON structs + parsing + fetch
-    ui.h / ui.cpp            display abstraction (Serial stubs until the
-                             Lite pinmap is confirmed — see below)
+    ui.h / ui.cpp            display abstraction: real 540x960 4bpp
+                             framebuffer rendering + test pattern
     types.h                  Settings / Weather / Spotify / Capture types
     timeutil.h / .cpp        ISO 8601 parsing + date math
     store.h / .cpp           persistence (NVS + SD): settings, habits,
@@ -237,7 +294,10 @@ e-ink-firmware/
     spotify.h / .cpp         Spotify remote (Now Playing + queue)
     games_a.h / .cpp         Chess, Sudoku, Solitaire, Minesweeper
     games_b.h / .cpp         2048, Blackjack, Trail West, Pixel Pet, Poker
-    reader.h / .cpp          EPUB/TXT/PDF reader + WiFi book download
+    reader.h / .cpp          Apple-Books-style library + EPUB/TXT/PDF
+                             reader, WiFi book download
+    reader_features.h/.cpp   pure logic: TOC/search/sort/bookmarks/
+                             streak/offline dictionary (host-tested)
     pdf_text.h / .cpp        best-effort PDF text extraction
     book_upload.h / .cpp     upload your own books over local WiFi
                              (QR code on screen, drag-and-drop page)
@@ -253,28 +313,31 @@ e-ink-firmware/
 
 ## Status — what is implemented vs TODO
 
-**Compiles: YES.** `pio run` (PlatformIO Core 6.2.0, framework-arduinoespressif32
-~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — last verified
-2026-12-19 (QR upload screen + drag-and-drop + PDF text extraction
-added; EPUB deflate inflate included). `firmware.bin` 1,360,512
-bytes; RAM 16.7% (54,812 / 327,680), Flash 39.9% (1,331,960 / 3,342,336). 12 compiler warnings, all reviewed
-and benign: 4× "possibly dangling reference" false positives on ArduinoJson
-`doc["x"] | ""` (values are copied into Strings while the document is
-alive), 4× int→int16_t narrowing on small screen coordinates, 2×
-`%02d` truncation warnings on time/date buffers, 1× `/*` inside a comment
-in the sketch. No errors. Build fixes along the way: two same-signature
-helpers made file-local (`rngNext()` in games_a/games_b, `inRect()` in
-games_a/system_apps), the Button2 library replaced by a local tap handler
-(`src/button.h` — Button2 is not in the PlatformIO registry), the
-LilyGo-EPD47 library dropped (not in the registry; nothing includes it),
-and `src/main.cpp` added because PlatformIO does not compile a `.ino`
-in a subfolder (the Arduino IDE sketch stays in `e-ink-display/`).
+**Compiles: default env YES; device env not yet.** `pio run`
+(esp32-s3, no epdiy) succeeds 2026-12-19 after the hardware
+bring-up: `firmware.bin` 1,578,352 bytes; RAM 17.4%
+(56,944 / 327,680), Flash 23.5% (1,540,902 / 6,553,600,
+default_16MB partitions). The epdiy branch of `src/hw.cpp` was
+syntax-checked against a stub header (only the epd_* symbols are
+undefined at link). The real device build,
+`pio run -e esp32-s3-lite`, still needs its first run on a machine
+with internet: it downloads espressif32 6.5.0 (Arduino core
+2.0.14) + epdiy from GitHub. Until that build + a flash + the
+BOOT-held test pattern pass on the real Lite, this is **not
+verified install-ready**.
 
 Implemented:
 
-- Display abstraction (`src/ui.*`): every screen draws through `Ui::`.
-  The bodies are Serial-logging stubs until the Lite pinmap is
-  confirmed — **do not invent a display pinout**.
+- Display (`src/ui.*` + `src/hw.*`): real portrait 540x960 4bpp
+  framebuffer rendering (vendored 5x7 font), rotated into the
+  panel frame and refreshed via epdiy (`epd_board_v7` /
+  ED047TC1, GC16 full / DU partial, full every 4 partials).
+  GxEPD2 removed — SPI driver, wrong for this parallel panel.
+- Touch: GT911 raw I2C (0x5D, INT=3, RST=9) -> tap/swipe/Home
+  circle; function button via PCA9535 IO1_2 -> backlight;
+  BQ27220 battery %; PCF8563 clock; SD on board SPI pins
+  (14/21/13/12); BL_EN (GPIO11) backlight PWM. Hold BOOT at
+  power-on for the orientation/grey/touch test pattern.
 - WiFi multi-network connect (Las Vegas + Rexburg, saved via hotspot
   setup), hotspot setup web page with captive-portal DNS
   (`src/wifi_setup.*`)
@@ -315,7 +378,13 @@ Implemented:
   the Upload screen is open, Reader re-scans on exit (no reboot).
   PDF books open as extracted text (cached in `/books/.cache/`),
   paginated like TXT/EPUB; scanned PDFs show a clear no-text
-  message, encrypted PDFs are refused
+  message, encrypted PDFs are refused. Apple-Books-style library:
+  Continue Reading, cover/list views, sort/filter/shelves/status,
+  reading goal + streak, contents, bookmarks, paragraph
+  highlights + notes with .txt export, in-book search, offline
+  dictionary + saved words, Appearance (Aa) themes/spacing/
+  margins/justification — see "Reader — Apple Books-style
+  library" above for honest limits
 - General timer: presets 5/15/25/45 + custom, on done the screen
   flashes 1 second and displays "Timer Done"
 - Spotify remote: Now Playing + queue display, play/pause/skip/volume
@@ -326,16 +395,18 @@ Implemented:
   (mini Oregon Trail), Pixel Pet (Tamagotchi), Poker (Texas Hold'em)
 - Power sleep: power button sleeps to the photo + time/date screen,
   no auto timeout
-- Home circle: Home. io21 button: warm backlight on/off.
+- Home circle: Home. Function button: warm backlight on/off.
 - Battery: warn at 20%
 
 TODO (not implemented — see `docs/DESIGN.md`):
 
-- **Display bring-up**: wire the GxEPD2 display object to the confirmed
-  Lite pinmap and swap the `Ui::` bodies from Serial logging to real
-  `display.*` calls. This is the one step that makes the firmware
-  install-ready. The constructor in `e-ink-display.ino` stays commented
-  out on purpose — do not guess the pins.
+- **First device build + flash**: run `pio run -e esp32-s3-lite`
+  with internet (fetches platform + epdiy), fix any epdiy API
+  drift, flash, and pass the BOOT-held test pattern. Unverified
+  until then: epdiy API names, panel rotation (`EINK_ROTATION`
+  in `src/config.h` — flip if upside down), GT911 coordinate
+  orientation/Home-circle reporting, PCA9535 button polarity,
+  I2C bus sharing between epdiy and Arduino Wire.
 - **Spotify relay server**: an endpoint at `HOSTED_BASE_URL/spotify-cmd`
   that accepts the device's POST and drives Spotify. Without it,
   commands are sent but nothing acts on them (the screen still shows
@@ -355,13 +426,11 @@ TODO (not implemented — see `docs/DESIGN.md`):
   text (no images/CSS); the whole book's text is held in RAM once
   open, as with TXT. Other ZIP compression methods show "This EPUB
   uses compression this build cannot open — convert to TXT".
-- **Time**: read the time/date from the PCF8563 RTC (synced by WiFi);
-  the sketch currently uses the hosted JSON's `generated_at`.
-- **Touch**: wire the GT911 touch controller to `onTouch()` /
-  `onSwipe()` and the capacitive Home circle.
+- **Time**: PCF8563 is read at boot and every 30 s; setting it
+  (NTP after WiFi) is still TODO — until set, hosted
+  `generated_at` is the fallback.
 - **Power**: real deep sleep (`esp_deep_sleep_start`), wake on power
   button / touch.
-- **Battery**: read the real % from the BQ27220 fuel gauge.
 - **Sleep photo**: real `data/sleep-photo.jpg` (add the photo file;
   do not commit personal photos unless you mean to).
 - **Solitaire**: cards cannot be moved back out of a foundation onto
@@ -369,6 +438,6 @@ TODO (not implemented — see `docs/DESIGN.md`):
   the CPU only acts in response to the player (no independent
   CPU-first betting round post-flop beyond a 25% check-raise).
 
-Do not treat this firmware as install-ready until the display
-bring-up above is done and it has been flashed and tested on the
-real Lite.
+Do not treat this firmware as install-ready until the
+esp32-s3-lite build compiles against real epdiy and the test
+pattern + touch pass on the real Lite.

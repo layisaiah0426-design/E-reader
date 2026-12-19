@@ -15,10 +15,15 @@
 #include <FS.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <ArduinoJson.h>
+
+#include <algorithm>
+#include <cstring>
 
 #include "config.h"
 #include "inflate.h"
 #include "pdf_text.h"
+#include "reader_features.h"
 #include "store.h"
 #include "ui.h"
 
@@ -39,6 +44,8 @@ const char *kEpubBlockedMsg =
     "This EPUB uses compression this build cannot open — convert to TXT";
 const uint32_t kMaxPdfTextBytes = 4u * 1024 * 1024;  // extracted-text cap
 const char *kPdfCacheDir = "/books/.cache";
+const char *kLibraryPath = "/books/.library.json";
+const char *kAnnotationsDir = "/books/.annotations";
 
 // ------------------------------------------------------------------ state
 bool s_open = false;
@@ -77,6 +84,85 @@ std::vector<RowHit> s_rowHits;
 String s_notice;  // e.g. EPUB-blocked message, shown above the list
 // "Upload books" button on the book list (opens book_upload screen).
 int16_t s_uploadBtnY = -1;  // -1 = not drawn (reading page)
+
+// ------------------------------------------------ Apple-Books-style state
+enum class RView {
+  Library, Reading, Menu, Toc, Bookmarks, Highlights, HighlightPick,
+  Search, Keyboard, Appearance, Detail, Shelves, Words, WordDetail
+};
+RView s_view = RView::Library;
+String s_todayKey;                 // set by sketch (readerSetTodayKey)
+int s_listPage = 0;                // paging for library + sub-lists
+String s_shelfFilter;              // "" = all shelves
+String s_detailFilename;           // book shown in Detail view
+bool s_detailFromReading = false;
+
+struct LibMeta {
+  String filename, title, author, shelf;
+  uint8_t status = 0;  // 0 Want, 1 Reading, 2 Finished
+  long lastOpened = 0, added = 0;
+  int progressPct = 0;
+  int estMinutesLeft = -1;
+};
+std::vector<LibMeta> s_metas;
+std::vector<String> s_shelves;
+std::vector<String> s_savedWords;
+struct StatDay { String date; int minutes = 0; int pages = 0; };
+std::vector<StatDay> s_stats;
+long s_counter = 0;                // monotonic last-opened/added counter
+bool s_libLoaded = false;
+String s_continueFilename;         // Continue Reading book
+
+std::vector<readerfeat::Bookmark> s_bookmarks;
+std::vector<readerfeat::Highlight> s_highlights;
+std::vector<readerfeat::TocEntry> s_toc;
+String s_epubAuthor;
+bool s_epubHasCover = false;
+std::vector<readerfeat::NavEntry> s_epubNav;       // NCX/nav entries
+std::vector<String> s_spinePaths;                  // resolved spine paths
+std::vector<int> s_spineCharOffsets;               // parallel to above
+
+String s_searchQuery;
+std::vector<readerfeat::SearchHit> s_searchHits;
+int s_searchIdx = -1;
+
+String s_kbText, s_kbTitle;
+int s_kbPurpose = 0;  // 0 search, 1 highlight note, 2 new shelf, 3 word
+String s_pendingHighlight;
+int s_pendingHighlightOffset = 0;
+String s_wordDetail;
+bool s_wordFromReading = false;
+
+uint32_t s_openMillis = 0;   // session start / last stats flush
+int s_sessionPages = 0;      // page turns since last stats flush
+int s_maxChars = 40;
+std::vector<int> s_lineCharOffsets;  // char offset per wrapped line
+
+struct Hit { int16_t x, y, w, h; int id; int index; };
+std::vector<Hit> s_hits;
+enum HitId {
+  HIT_NONE = 0, HIT_UPLOAD, HIT_BOOK, HIT_BOOK_INFO, HIT_CONTINUE,
+  HIT_VIEW_TOGGLE, HIT_SORT, HIT_FILTER, HIT_SHELVES, HIT_WORDS,
+  HIT_SHELF_CHIP, HIT_PAGE_PREV, HIT_PAGE_NEXT,
+  HIT_MENU_ITEM, HIT_TOC_ITEM, HIT_BOOKMARK_ITEM, HIT_BOOKMARK_DEL,
+  HIT_ADD_BOOKMARK, HIT_HIGHLIGHT_ITEM, HIT_HIGHLIGHT_DEL,
+  HIT_EXPORT, HIT_SEARCH_ITEM, HIT_SEARCH_NEW, HIT_SEARCH_PREV,
+  HIT_SEARCH_NEXT, HIT_KEY, HIT_KB_DONE, HIT_KB_SKIP, HIT_KB_BACK,
+  HIT_APPEAR_ROW, HIT_DETAIL_OPEN, HIT_DETAIL_STATUS, HIT_DETAIL_SHELF,
+  HIT_DETAIL_EXPORT, HIT_SHELF_ITEM, HIT_SHELF_NEW, HIT_SHELF_DEL,
+  HIT_WORD_ITEM, HIT_WORD_SAVE, HIT_WORD_TYPE, HIT_BACK_ROW
+};
+void addHit(int16_t x, int16_t y, int16_t w, int16_t h, int id, int index = -1) {
+  s_hits.push_back(Hit{x, y, w, h, id, index});
+}
+const Hit *findHit(int16_t x, int16_t y) {
+  // Reverse order: later-drawn (topmost) hits win overlaps.
+  for (int i = (int)s_hits.size() - 1; i >= 0; i--) {
+    const Hit &h = s_hits[i];
+    if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) return &h;
+  }
+  return nullptr;
+}
 
 // ------------------------------------------------------------------ helpers
 uint16_t readU16(File &f) {
@@ -218,44 +304,75 @@ int currentChapterIndex() {
   return idx;
 }
 
+// ------------------------------------------------ appearance helpers
+int16_t marginPx() {
+  return s_settings.readerMargin == 0 ? 8
+         : s_settings.readerMargin >= 2 ? 48 : 24;
+}
+int16_t lineHeightPx() {
+  int16_t base = 8 * s_fontSize;
+  return base + (s_settings.readerLineSpacing == 0 ? 1
+                 : s_settings.readerLineSpacing >= 2 ? 10 : 5);
+}
+String statusLabel(uint8_t st) {
+  return st == 2 ? "Finished" : st == 1 ? "Reading" : "Want to Read";
+}
+String truncStr(const String &in, int maxChars) {
+  if ((int)in.length() <= maxChars) return in;
+  if (maxChars < 4) return in.substring(0, maxChars);
+  return in.substring(0, maxChars - 3) + "...";
+}
+
 // Wrap one paragraph into lines of at most maxCharsPerLine, by words
 // (long words are hard-split). Appends to `out`.
-void wrapParagraph(const String &para, int16_t maxChars, std::vector<String> &out) {
+void wrapParagraph(const String &para, int16_t maxChars,
+                   std::vector<String> &out,
+                   std::vector<int> &outOffsets, int paraCharStart) {
   if (para.length() == 0) {
     out.push_back("");
+    outOffsets.push_back(paraCharStart);
     return;
   }
   String line;
+  int lineStart = 0;  // index in para of first word on current line
   int start = 0;
   int len = para.length();
   while (start < len) {
-    // Skip leading spaces.
     while (start < len && para[start] == ' ') start++;
     if (start >= len) break;
     int end = para.indexOf(' ', start);
     if (end < 0) end = len;
     String word = para.substring(start, end);
-    // Hard-split an over-long word.
+    int wordStart = start;
     while ((int)word.length() > maxChars) {
       if (line.length() > 0) {
         out.push_back(line);
+        outOffsets.push_back(paraCharStart + lineStart);
         line = "";
       }
       out.push_back(word.substring(0, maxChars));
+      outOffsets.push_back(paraCharStart + wordStart);
       word = word.substring(maxChars);
+      wordStart += maxChars;
     }
     if (line.length() == 0) {
       line = word;
+      lineStart = wordStart;
     } else if ((int)(line.length() + 1 + word.length()) <= maxChars) {
       line += " ";
       line += word;
     } else {
       out.push_back(line);
+      outOffsets.push_back(paraCharStart + lineStart);
       line = word;
+      lineStart = wordStart;
     }
     start = end + 1;
   }
-  if (line.length() > 0 || out.empty()) out.push_back(line);
+  if (line.length() > 0 || out.empty()) {
+    out.push_back(line);
+    outOffsets.push_back(paraCharStart + lineStart);
+  }
 }
 
 // Chapter titles in load order; repaginate() pairs them with start lines.
@@ -263,16 +380,18 @@ std::vector<String> g_chapterTitles;
 
 void repaginate() {
   uint8_t size = s_fontSize < 1 ? 1 : (s_fontSize > 3 ? 3 : s_fontSize);
-  int16_t lineH = 8 * size + 4;
+  int16_t lineH = lineHeightPx();
   // Title row (~44 px) + bottom % / time-left row (~40 px).
   int availH = Ui::CONTENT_H - 44 - 40;
   s_linesPerPage = availH / lineH;
   if (s_linesPerPage < 1) s_linesPerPage = 1;
 
-  int16_t maxChars = (Ui::W - 2 * kMargin) / Ui::charWidth(size);
+  int16_t maxChars = (Ui::W - 2 * marginPx()) / Ui::charWidth(size);
   if (maxChars < 1) maxChars = 1;
+  s_maxChars = maxChars;
 
   s_lines.clear();
+  s_lineCharOffsets.clear();
   s_chapters.clear();
   size_t nextBoundary = 0;
   int charPos = 0;  // char offset in s_text at the start of this paragraph
@@ -289,7 +408,7 @@ void repaginate() {
       s_chapters.push_back(ch);
       nextBoundary++;
     }
-    wrapParagraph(para, maxChars, s_lines);
+    wrapParagraph(para, maxChars, s_lines, s_lineCharOffsets, charPos);
     if (nl < 0) break;
     charPos = nl + 1;
     start = nl + 1;
@@ -299,6 +418,60 @@ void repaginate() {
     s_chapters[i].title = g_chapterTitles[i];
   }
   clampOffset();
+}
+
+int currentCharOffset() {
+  if (s_lineOffset >= 0 && s_lineOffset < (int)s_lineCharOffsets.size())
+    return s_lineCharOffsets[s_lineOffset];
+  return 0;
+}
+int lineForCharOffset(int off) {
+  int line = 0;
+  for (int i = 0; i < (int)s_lineCharOffsets.size(); i++) {
+    if (s_lineCharOffsets[i] <= off) line = i;
+    else break;
+  }
+  return line;
+}
+void jumpToCharOffset(int off) {
+  int line = lineForCharOffset(off);
+  if (s_scrollMode) {
+    s_lineOffset = line;
+  } else {
+    int page = s_linesPerPage > 0 ? line / s_linesPerPage : 0;
+    s_lineOffset = page * s_linesPerPage;
+  }
+  clampOffset();
+}
+// Paragraph (blank-line delimited block) containing a char offset.
+// If the block is huge (no blank lines in the source), fall back to
+// the single line block around the offset so a highlight stays sane.
+String paragraphAt(int off, int &paraStart) {
+  int len = (int)s_text.length();
+  if (off < 0) off = 0;
+  if (off > len) off = len;
+  int start = 0;
+  int search = off;
+  while (search > 0) {
+    int idx = s_text.lastIndexOf("\n\n", search - 1);
+    if (idx < 0) { start = 0; break; }
+    start = idx + 2;
+    break;
+  }
+  int end = s_text.indexOf("\n\n", off);
+  if (end < 0) end = len;
+  if (end - start > 1200) {
+    int ls = off > 0 ? s_text.lastIndexOf('\n', off - 1) : -1;
+    start = ls < 0 ? 0 : ls + 1;
+    int le = s_text.indexOf('\n', off);
+    end = le < 0 ? len : le;
+  }
+  paraStart = start;
+  String para = s_text.substring(start, end);
+  para.replace("\n", " ");
+  para.trim();
+  if ((int)para.length() > 600) para = para.substring(0, 600);
+  return para;
 }
 
 // ------------------------------------------------------------------ EPUB/ZIP
@@ -647,6 +820,11 @@ EpubResult loadEpub(const String &path, String &fullText) {
   fullText = "";
   g_chapterTitles.clear();
   s_chapterStartChar.clear();
+  s_epubAuthor = "";
+  s_epubHasCover = false;
+  s_epubNav.clear();
+  s_spinePaths.clear();
+  s_spineCharOffsets.clear();
   File f = SD.open(path, FILE_READ);
   if (!f) return EPUB_ERROR;
   std::vector<ZipEntry> entries;
@@ -694,10 +872,22 @@ EpubResult loadEpub(const String &path, String &fullText) {
   int slash = opfPath.lastIndexOf('/');
   if (slash > 0) opfDir = opfPath.substring(0, slash);
 
-  // Manifest: id -> href (XHTML items only matter for the spine).
+  // Dublin Core author + cover metadata (cover image itself is
+  // not decoded — grayscale placeholder in the library).
+  s_epubAuthor = xmlElementText(opfXml, "<dc:creator>", "</dc:creator>");
+  decodeEntities(s_epubAuthor);
+  s_epubAuthor.trim();
+  if (opfXml.indexOf("name=\"cover\"") >= 0 ||
+      opfXml.indexOf("cover-image") >= 0)
+    s_epubHasCover = true;
+
+  // Manifest: id -> href, all items (spine uses XHTML; TOC uses
+  // the NCX/nav item; cover detection uses properties).
   struct ManifestItem {
     String id;
     String href;
+    String mediaType;
+    String properties;
   };
   std::vector<ManifestItem> manifest;
   int pos = 0;
@@ -710,11 +900,10 @@ EpubResult loadEpub(const String &path, String &fullText) {
     ManifestItem mi;
     mi.id = xmlAttr(tag, "id");
     mi.href = xmlAttr(tag, "href");
-    String mt = xmlAttr(tag, "media-type");
-    if (mi.id.length() > 0 && mi.href.length() > 0 &&
-        (mt == "application/xhtml+xml" || mt == "text/html")) {
-      manifest.push_back(mi);
-    }
+    mi.mediaType = xmlAttr(tag, "media-type");
+    mi.properties = xmlAttr(tag, "properties");
+    if (mi.properties.indexOf("cover-image") >= 0) s_epubHasCover = true;
+    if (mi.id.length() > 0 && mi.href.length() > 0) manifest.push_back(mi);
     pos = gt + 1;
   }
 
@@ -738,7 +927,9 @@ EpubResult loadEpub(const String &path, String &fullText) {
   for (const String &idref : spine) {
     String href;
     for (const auto &mi : manifest) {
-      if (mi.id == idref) {
+      if (mi.id == idref &&
+          (mi.mediaType == "application/xhtml+xml" ||
+           mi.mediaType == "text/html")) {
         href = mi.href;
         break;
       }
@@ -761,16 +952,50 @@ EpubResult loadEpub(const String &path, String &fullText) {
     if (fullText.length() > 0) fullText += "\n\n";
     s_chapterStartChar.push_back(fullText.length());
     g_chapterTitles.push_back(title);
+    s_spinePaths.push_back(entryPath);
+    s_spineCharOffsets.push_back(fullText.length());
     fullText += text;
+  }
+
+  // Table of contents: EPUB3 nav document preferred, else NCX.
+  for (int pass = 0; pass < 2 && s_epubNav.empty(); pass++) {
+    for (const auto &mi : manifest) {
+      bool isNav = mi.properties.indexOf("nav") >= 0;
+      bool isNcx = mi.mediaType == "application/x-dtbncx+xml";
+      if ((pass == 0 && !isNav) || (pass == 1 && !isNcx)) continue;
+      const ZipEntry *tocEntry =
+          findEntry(entries, resolveEntryPath(opfDir, mi.href));
+      if (!tocEntry) continue;
+      String tocXml;
+      if (readEntry(f, *tocEntry, tocXml) != ENTRY_OK) continue;
+      s_epubNav = isNav ? readerfeat::parseEpubNav(
+                              std::string(tocXml.c_str()))
+                        : readerfeat::parseEpubNcx(
+                              std::string(tocXml.c_str()));
+      // Nav hrefs are relative to the nav/NCX file's directory;
+      // normalise to ZIP entry paths for spine matching.
+      String tocDir = opfDir;
+      String tocPath = resolveEntryPath(opfDir, mi.href);
+      int tsl = tocPath.lastIndexOf('/');
+      if (tsl > 0) tocDir = tocPath.substring(0, tsl);
+      for (auto &ne : s_epubNav)
+        ne.src = std::string(
+            resolveEntryPath(tocDir, String(ne.src.c_str())).c_str());
+      break;
+    }
   }
   f.close();
   if (fullText.length() == 0) return EPUB_ERROR;
   return EPUB_OK;
 }
 
-// Best-effort EPUB <dc:title> for the book list ("" if anything is
-// unparseable — caller uses filename).
-String epubTitleFromFile(const String &path) {
+// Best-effort EPUB metadata for the library: dc:title, dc:creator,
+// and whether a cover image is declared (metadata only — the image
+// is not decoded). Empty title = unparseable, caller uses filename.
+String epubMetaFromFile(const String &path, String &authorOut,
+                        bool &hasCoverOut) {
+  authorOut = "";
+  hasCoverOut = false;
   File f = SD.open(path, FILE_READ);
   if (!f) return "";
   std::vector<ZipEntry> entries;
@@ -812,7 +1037,257 @@ String epubTitleFromFile(const String &path) {
   String title = xmlElementText(opfXml, "<dc:title>", "</dc:title>");
   decodeEntities(title);
   title.trim();
+  authorOut = xmlElementText(opfXml, "<dc:creator>", "</dc:creator>");
+  decodeEntities(authorOut);
+  authorOut.trim();
+  hasCoverOut = opfXml.indexOf("name=\"cover\"") >= 0 ||
+                opfXml.indexOf("cover-image") >= 0;
   return title;
+}
+
+// ------------------------------------------------ library persistence
+// /books/.library.json on SD, NVS ("readerlib") fallback. Holds
+// per-book meta, shelves, saved words, daily reading stats and the
+// monotonic last-opened counter. Annotations live per book in
+// /books/.annotations/<stem>.json (NVS hash-key fallback).
+uint32_t fnvHash(const String &s) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < (int)s.length(); i++) {
+    h ^= (uint8_t)s[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+String annotationsPath(const String &filename) {
+  return String(kAnnotationsDir) + "/" + stripExtension(filename) + ".json";
+}
+String annotationsNvsKey(const String &filename) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "ra%08lx", (unsigned long)fnvHash(filename));
+  return String(buf);
+}
+bool writeTextFile(const String &path, const String &content) {
+  if (!Store::sdAvailable()) return false;
+  SD.mkdir(BOOKS_DIR);
+  File f = SD.open(path, FILE_WRITE);
+  if (!f) return false;
+  f.print(content);
+  f.close();
+  return true;
+}
+String readTextFile(const String &path) {
+  if (!Store::sdAvailable()) return "";
+  File f = SD.open(path, FILE_READ);
+  if (!f) return "";
+  String raw = f.readString();
+  f.close();
+  return raw;
+}
+
+LibMeta *findMeta(const String &filename) {
+  for (auto &m : s_metas)
+    if (m.filename == filename) return &m;
+  return nullptr;
+}
+LibMeta &metaFor(const String &filename) {
+  LibMeta *m = findMeta(filename);
+  if (m) return *m;
+  LibMeta nm;
+  nm.filename = filename;
+  nm.added = ++s_counter;
+  s_metas.push_back(nm);
+  return s_metas.back();
+}
+
+void saveLibrary() {
+  JsonDocument doc;
+  doc["counter"] = s_counter;
+  doc["continue"] = s_continueFilename;
+  JsonArray books = doc["books"].to<JsonArray>();
+  for (const auto &m : s_metas) {
+    JsonObject o = books.add<JsonObject>();
+    o["file"] = m.filename;
+    o["title"] = m.title;
+    o["author"] = m.author;
+    o["shelf"] = m.shelf;
+    o["status"] = m.status;
+    o["lastOpened"] = m.lastOpened;
+    o["added"] = m.added;
+    o["pct"] = m.progressPct;
+    o["minLeft"] = m.estMinutesLeft;
+  }
+  JsonArray shelves = doc["shelves"].to<JsonArray>();
+  for (const auto &sh : s_shelves) shelves.add(sh);
+  JsonArray words = doc["savedWords"].to<JsonArray>();
+  for (const auto &w : s_savedWords) words.add(w);
+  JsonArray stats = doc["stats"].to<JsonArray>();
+  for (const auto &d : s_stats) {
+    JsonObject o = stats.add<JsonObject>();
+    o["date"] = d.date;
+    o["minutes"] = d.minutes;
+    o["pages"] = d.pages;
+  }
+  String out;
+  serializeJson(doc, out);
+  if (!writeTextFile(kLibraryPath, out)) Store::saveJson("readerlib", out);
+}
+
+void loadLibrary(bool force = false) {
+  if (s_libLoaded && !force) return;
+  s_libLoaded = true;
+  String raw = readTextFile(kLibraryPath);
+  if (raw.length() == 0) raw = Store::loadJson("readerlib", "");
+  if (raw.length() == 0) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, raw)) return;
+  s_counter = doc["counter"] | 0L;
+  s_continueFilename = doc["continue"] | "";
+  s_metas.clear();
+  for (JsonObject o : doc["books"].as<JsonArray>()) {
+    LibMeta m;
+    m.filename = o["file"] | "";
+    if (m.filename.length() == 0) continue;
+    m.title = o["title"] | "";
+    m.author = o["author"] | "";
+    m.shelf = o["shelf"] | "";
+    m.status = o["status"] | 0;
+    m.lastOpened = o["lastOpened"] | 0L;
+    m.added = o["added"] | 0L;
+    m.progressPct = o["pct"] | 0;
+    m.estMinutesLeft = o["minLeft"] | -1;
+    s_metas.push_back(m);
+  }
+  s_shelves.clear();
+  for (JsonVariant v : doc["shelves"].as<JsonArray>()) {
+    String sh = v | "";
+    if (sh.length() > 0) s_shelves.push_back(sh);
+  }
+  s_savedWords.clear();
+  for (JsonVariant v : doc["savedWords"].as<JsonArray>()) {
+    String w = v | "";
+    if (w.length() > 0) s_savedWords.push_back(w);
+  }
+  s_stats.clear();
+  for (JsonObject o : doc["stats"].as<JsonArray>()) {
+    StatDay d;
+    d.date = o["date"] | "";
+    d.minutes = o["minutes"] | 0;
+    d.pages = o["pages"] | 0;
+    if (d.date.length() > 0) s_stats.push_back(d);
+  }
+}
+
+void saveAnnotations() {
+  if (s_current.filename.length() == 0) return;
+  JsonDocument doc;
+  JsonArray marks = doc["bookmarks"].to<JsonArray>();
+  for (const auto &b : s_bookmarks) {
+    JsonObject o = marks.add<JsonObject>();
+    o["off"] = (long)b.charOffset;
+    o["pct"] = b.pct;
+    o["snippet"] = b.snippet.c_str();
+  }
+  JsonArray hls = doc["highlights"].to<JsonArray>();
+  for (const auto &h : s_highlights) {
+    JsonObject o = hls.add<JsonObject>();
+    o["off"] = (long)h.charOffset;
+    o["text"] = h.text.c_str();
+    o["note"] = h.note.c_str();
+  }
+  String out;
+  serializeJson(doc, out);
+  SD.mkdir(BOOKS_DIR);
+  SD.mkdir(kAnnotationsDir);
+  if (!writeTextFile(annotationsPath(s_current.filename), out))
+    Store::saveJson(annotationsNvsKey(s_current.filename).c_str(), out);
+}
+
+void loadAnnotations(const String &filename) {
+  s_bookmarks.clear();
+  s_highlights.clear();
+  String raw = readTextFile(annotationsPath(filename));
+  if (raw.length() == 0)
+    raw = Store::loadJson(annotationsNvsKey(filename).c_str(), "");
+  if (raw.length() == 0) return;
+  JsonDocument doc;
+  if (deserializeJson(doc, raw)) return;
+  for (JsonObject o : doc["bookmarks"].as<JsonArray>()) {
+    readerfeat::Bookmark b;
+    b.charOffset = (size_t)(o["off"] | 0L);
+    b.pct = o["pct"] | 0;
+    b.snippet = o["snippet"] | "";
+    s_bookmarks.push_back(b);
+  }
+  for (JsonObject o : doc["highlights"].as<JsonArray>()) {
+    readerfeat::Highlight h;
+    h.charOffset = (size_t)(o["off"] | 0L);
+    h.text = o["text"] | "";
+    h.note = o["note"] | "";
+    if (h.text.length() > 0) s_highlights.push_back(h);
+  }
+}
+
+// Export highlights + bookmarks as plain text next to the books.
+String exportAnnotations(const ReaderBook &book,
+                         const std::vector<readerfeat::Highlight> &hls,
+                         const std::vector<readerfeat::Bookmark> &marks) {
+  std::string body = readerfeat::exportHighlights(
+      std::string(book.title.c_str()), hls, marks);
+  String path = String(BOOKS_DIR) + "/" + stripExtension(book.filename) +
+                "-highlights.txt";
+  if (writeTextFile(path, String(body.c_str()))) return path;
+  return "";
+}
+
+// ------------------------------------------------ reading stats / goals
+StatDay &statFor(const String &date) {
+  for (auto &d : s_stats)
+    if (d.date == date) return d;
+  StatDay nd;
+  nd.date = date;
+  s_stats.push_back(nd);
+  return s_stats.back();
+}
+StatDay todayStat() {
+  for (const auto &d : s_stats)
+    if (d.date == s_todayKey) return d;
+  return StatDay{s_todayKey, 0, 0};
+}
+int readingStreakDays() {
+  std::vector<readerfeat::DayStat> days;
+  for (const auto &d : s_stats)
+    days.push_back(readerfeat::DayStat{std::string(d.date.c_str()),
+                                       d.minutes, d.pages});
+  return readerfeat::readingStreak(days, std::string(s_todayKey.c_str()));
+}
+// Flush elapsed session time + page turns into today's stats.
+void flushReadingStats() {
+  if (!s_open || s_todayKey.length() == 0) return;
+  uint32_t now = millis();
+  uint32_t elapsedSec = (now - s_openMillis) / 1000;
+  int minutes = (int)(elapsedSec / 60);
+  if (minutes == 0 && s_sessionPages == 0) return;
+  StatDay &d = statFor(s_todayKey);
+  d.minutes += minutes;
+  d.pages += s_sessionPages;
+  s_sessionPages = 0;
+  s_openMillis += (uint32_t)minutes * 60000;
+  saveLibrary();
+}
+void notePageTurn() {
+  s_sessionPages++;
+  s_turns++;
+  if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
+  if (s_settings.readerPageAnim == 1) Ui::flashBlack(80);
+  // Auto-Finished at the end of the book.
+  if (readerPagePct() >= 99) {
+    loadLibrary();
+    LibMeta &m = metaFor(s_current.filename);
+    if (m.status != 2) {
+      m.status = 2;
+      saveLibrary();
+    }
+  }
 }
 
 // ------------------------------------------------------------------ TXT load
@@ -945,13 +1420,1152 @@ void restoreProgress() {
   clampOffset();
 }
 
+// ------------------------------------------------ sub-screen drawing
+int16_t s_readingTextY = 0;
+int16_t s_readingLineH = 20;
+
+void buildToc() {
+  s_toc.clear();
+  std::string text(s_text.c_str());
+  if (!s_epubNav.empty()) {
+    for (const auto &ne : s_epubNav) {
+      for (int i = 0; i < (int)s_spinePaths.size(); i++) {
+        if (s_spinePaths[i] == String(ne.src.c_str())) {
+          bool dup = false;
+          for (const auto &t : s_toc)
+            if ((int)t.charOffset == s_spineCharOffsets[i]) dup = true;
+          if (!dup)
+            s_toc.push_back(readerfeat::TocEntry{
+                ne.title, (size_t)s_spineCharOffsets[i]});
+          break;
+        }
+      }
+    }
+    if (s_toc.size() < 2) s_toc.clear();
+  }
+  if (s_toc.empty() && s_chapters.size() > 1) {
+    for (int i = 0; i < (int)s_chapters.size(); i++) {
+      int off = i < (int)s_chapterStartChar.size() ? s_chapterStartChar[i] : 0;
+      String t = s_chapters[i].title;
+      if (t.length() == 0) t = "Chapter " + String(i + 1);
+      s_toc.push_back(readerfeat::TocEntry{std::string(t.c_str()),
+                                           (size_t)(off < 0 ? 0 : off)});
+    }
+  }
+  if (s_toc.empty()) {
+    auto headings = readerfeat::tocFromHeadings(text);
+    if (headings.size() >= 2) s_toc = headings;
+  }
+  if (s_toc.empty()) s_toc = readerfeat::tocFallback(text, 10);
+  if (!s_toc.empty() && s_toc[0].charOffset > 500) {
+    s_toc.insert(s_toc.begin(),
+                 readerfeat::TocEntry{"Beginning", 0});
+  }
+}
+
+// Indices into s_cachedList after sort (already applied) + filter.
+std::vector<int> displayBookIndices() {
+  std::vector<readerfeat::BookMeta> metas;
+  for (const auto &b : s_cachedList) {
+    readerfeat::BookMeta m;
+    m.filename = b.filename.c_str();
+    m.title = b.title.c_str();
+    m.author = b.author.c_str();
+    m.shelf = b.shelf.c_str();
+    m.status = (readerfeat::BookStatus)b.status;
+    m.lastOpened = b.lastOpened;
+    m.added = b.added;
+    m.progressPct = b.progressPct;
+    m.onCard = b.onCard;
+    metas.push_back(m);
+  }
+  auto idx = readerfeat::filterBookMetas(
+      metas, s_settings.libraryFilter, std::string(s_shelfFilter.c_str()));
+  std::vector<int> out;
+  for (size_t i : idx) out.push_back((int)i);
+  return out;
+}
+
+const ReaderBook *findBook(const String &filename) {
+  for (const auto &b : s_cachedList)
+    if (b.filename == filename) return &b;
+  return nullptr;
+}
+
+void drawCoverPlaceholder(int16_t x, int16_t y, int16_t w, int16_t h,
+                          const ReaderBook &b, bool big) {
+  // Grayscale placeholder cover: grey block, initials, title lines.
+  // Embedded EPUB cover images are not decoded (see reader.h).
+  Ui::greyRect(x, y, w, h, b.hasCoverMeta ? 10 : 12);
+  Ui::rect(x, y, w, h, false);
+  std::string ini = readerfeat::initials(std::string(b.title.c_str()),
+                                         std::string(b.author.c_str()));
+  Ui::textCentered(x, y + h / 2 - (big ? 24 : 12), w, String(ini.c_str()),
+                   big ? 3 : 2, true);
+  if (big) {
+    Ui::textWrapped(x + 8, y + h - 64, w - 16, truncStr(b.title, 42), 1);
+    if (b.author.length() > 0)
+      Ui::textWrapped(x + 8, y + h - 28, w - 16, truncStr(b.author, 28), 1);
+  }
+}
+
+String bookSubLine(const ReaderBook &b) {
+  String sub = b.isEpub ? "EPUB" : (b.isPdf ? "PDF" : "TXT");
+  sub += "  •  " + statusLabel(b.status);
+  if (b.shelf.length() > 0) sub += "  •  " + b.shelf;
+  if (!b.onCard) sub += "  •  hosted";
+  return sub;
+}
+String progressLine(const ReaderBook &b) {
+  String s = String(b.progressPct) + "% read";
+  if (b.estMinutesLeft >= 0 && b.status != 2)
+    s += "  •  ~" + String(b.estMinutesLeft) + " min left";
+  if (b.status == 2) s += "  •  Finished";
+  return s;
+}
+
+void drawPageNav(int16_t y, int page, int pages) {
+  if (pages <= 1) return;
+  Ui::button(kMargin, y, 120, 40, "< Prev", page > 0);
+  addHit(kMargin, y, 120, 40, HIT_PAGE_PREV);
+  Ui::textCentered(0, y + 10, Ui::W,
+                   "Page " + String(page + 1) + "/" + String(pages), 1);
+  Ui::button(Ui::W - kMargin - 120, y, 120, 40, "Next >", page < pages - 1);
+  addHit(Ui::W - kMargin - 120, y, 120, 40, HIT_PAGE_NEXT);
+}
+
+void drawLibrary() {
+  Ui::header("Library");
+  int16_t y = Ui::CONTENT_Y + 52;
+  // Reading goal header.
+  StatDay today = todayStat();
+  int goal = s_settings.readingGoalMin > 0 ? s_settings.readingGoalMin : 20;
+  String stats = "Today " + String(today.minutes) + "/" + String(goal) +
+                 " min  •  " + String(today.pages) + " pages  •  " +
+                 String(readingStreakDays()) + " day streak";
+  Ui::text(kMargin, y, stats, 1, true);
+  y += 20;
+  Ui::progressBar(kMargin, y, Ui::W - 2 * kMargin, 8,
+                  goal > 0 ? (float)today.minutes / (float)goal : 0);
+  y += 16;
+  if (s_notice.length() > 0) {
+    int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, s_notice, 1);
+    y += n * 12 + 6;
+    s_notice = "";
+  }
+  if (!Store::sdAvailable()) {
+    Ui::text(kMargin, y, "No SD card — hosted books only.", 1);
+    y += 20;
+  }
+
+  // Continue Reading card.
+  const ReaderBook *cont = findBook(s_continueFilename);
+  if (cont && cont->onCard && cont->status != 2) {
+    Ui::text(kMargin, y, "Continue Reading", 2, true);
+    y += 28;
+    Ui::rect(kMargin, y, Ui::W - 2 * kMargin, 84, false);
+    drawCoverPlaceholder(kMargin + 8, y + 8, 48, 68, *cont, false);
+    Ui::text(kMargin + 68, y + 8, truncStr(cont->title, 30), 2, true);
+    if (cont->author.length() > 0)
+      Ui::text(kMargin + 68, y + 32, truncStr(cont->author, 36), 1);
+    Ui::progressBar(kMargin + 68, y + 52, Ui::W - kMargin - 68 - 64, 8,
+                    cont->progressPct / 100.0f);
+    Ui::text(kMargin + 68, y + 64, progressLine(*cont), 1);
+    Ui::text(Ui::W - kMargin - 36, y + 28, ">", 3, true);
+    addHit(kMargin, y, Ui::W - 2 * kMargin - 52, 84, HIT_CONTINUE);
+    addHit(Ui::W - kMargin - 52, y, 52, 84, HIT_BOOK_INFO,
+           (int)(cont - &s_cachedList[0]));
+    y += 96;
+  }
+
+  // Controls row 1: Upload / view / sort / filter.
+  const int16_t btnW = (Ui::W - 2 * kMargin - 18) / 4;
+  auto ctrlBtn = [&](int col, const String &label, int id) {
+    int16_t bx = kMargin + col * (btnW + 6);
+    Ui::button(bx, y, btnW, 44, label);
+    addHit(bx, y, btnW, 44, id);
+  };
+  ctrlBtn(0, "Upload", HIT_UPLOAD);
+  s_uploadBtnY = y;
+  ctrlBtn(1, s_settings.libraryCoverView ? "List" : "Covers", HIT_VIEW_TOGGLE);
+  String sortLabel = s_settings.librarySort == 1 ? "Sort: Recent"
+                     : s_settings.librarySort == 2 ? "Sort: Added"
+                                                   : "Sort: Title";
+  ctrlBtn(2, sortLabel, HIT_SORT);
+  String filterLabel = s_settings.libraryFilter == 1 ? "Reading"
+                       : s_settings.libraryFilter == 2 ? "Finished"
+                       : s_settings.libraryFilter == 3 ? "Want"
+                                                       : "All books";
+  ctrlBtn(3, filterLabel, HIT_FILTER);
+  y += 52;
+  // Controls row 2: Shelves / Saved words / shelf chips.
+  Ui::button(kMargin, y, btnW, 40, "Shelves");
+  addHit(kMargin, y, btnW, 40, HIT_SHELVES);
+  Ui::button(kMargin + btnW + 6, y, btnW, 40, "Words");
+  addHit(kMargin + btnW + 6, y, btnW, 40, HIT_WORDS);
+  if (!s_shelves.empty()) {
+    int16_t cx = kMargin + 2 * (btnW + 6);
+    String chip = s_shelfFilter.length() == 0 ? "Shelf: All"
+                                              : "Shelf: " + s_shelfFilter;
+    Ui::button(cx, y, Ui::W - kMargin - cx, 40, truncStr(chip, 22),
+               s_shelfFilter.length() > 0);
+    addHit(cx, y, Ui::W - kMargin - cx, 40, HIT_SHELF_CHIP);
+  }
+  y += 50;
+
+  std::vector<int> idx = displayBookIndices();
+  int16_t listBottom = Ui::H - Ui::NAV_BAR_H - 52;
+  if (idx.empty()) {
+    Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin,
+                    s_cachedList.empty()
+                        ? "No books yet. Tap Upload above, or copy "
+                          ".txt/.epub/.pdf files into /books on the TF card."
+                        : "No books match this filter/shelf.", 1);
+    return;
+  }
+
+  if (!s_settings.libraryCoverView) {
+    const int16_t rowH = 76;
+    int perPage = (listBottom - y) / rowH;
+    if (perPage < 1) perPage = 1;
+    int pages = ((int)idx.size() + perPage - 1) / perPage;
+    if (s_listPage >= pages) s_listPage = pages - 1;
+    if (s_listPage < 0) s_listPage = 0;
+    for (int r = 0; r < perPage; r++) {
+      int pos = s_listPage * perPage + r;
+      if (pos >= (int)idx.size()) break;
+      const ReaderBook &b = s_cachedList[idx[pos]];
+      int16_t rowY = y + r * rowH;
+      Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8, false);
+      drawCoverPlaceholder(kMargin + 6, rowY + 6, 42, 56, b, false);
+      Ui::text(kMargin + 58, rowY + 6, truncStr(b.title, 30), 2, true);
+      String sub = b.author.length() > 0 ? truncStr(b.author, 24) + "  •  " : "";
+      sub += bookSubLine(b);
+      Ui::text(kMargin + 58, rowY + 30, truncStr(sub, 52), 1);
+      Ui::progressBar(kMargin + 58, rowY + 48, 220, 7,
+                      b.progressPct / 100.0f);
+      Ui::text(kMargin + 286, rowY + 44, progressLine(b), 1);
+      Ui::text(Ui::W - kMargin - 32, rowY + 20, ">", 2, true);
+      addHit(kMargin, rowY, Ui::W - 2 * kMargin - 48, rowH - 8,
+             HIT_BOOK, idx[pos]);
+      addHit(Ui::W - kMargin - 48, rowY, 48, rowH - 8,
+             HIT_BOOK_INFO, idx[pos]);
+    }
+    drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+  } else {
+    const int16_t cardW = (Ui::W - 2 * kMargin - 16) / 3;
+    const int16_t cardH = 224;
+    int rows = (listBottom - y) / cardH;
+    if (rows < 1) rows = 1;
+    int perPage = rows * 3;
+    int pages = ((int)idx.size() + perPage - 1) / perPage;
+    if (s_listPage >= pages) s_listPage = pages - 1;
+    if (s_listPage < 0) s_listPage = 0;
+    for (int r = 0; r < perPage; r++) {
+      int pos = s_listPage * perPage + r;
+      if (pos >= (int)idx.size()) break;
+      const ReaderBook &b = s_cachedList[idx[pos]];
+      int16_t cx = kMargin + (r % 3) * (cardW + 8);
+      int16_t cy = y + (r / 3) * cardH;
+      drawCoverPlaceholder(cx, cy, cardW, 150, b, true);
+      Ui::textWrapped(cx, cy + 156, cardW, truncStr(b.title, 36), 1);
+      Ui::progressBar(cx, cy + 196, cardW - 28, 7, b.progressPct / 100.0f);
+      Ui::text(cx + cardW - 22, cy + 190, "i", 2, true);
+      addHit(cx, cy, cardW, cardH - 8, HIT_BOOK, idx[pos]);
+      addHit(cx + cardW - 36, cy + cardH - 44, 36, 36,
+             HIT_BOOK_INFO, idx[pos]);
+    }
+    drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+  }
+}
+
+void drawReadingPage(bool highlightPick) {
+  // Theme background.
+  if (s_settings.readerTheme == 2) {
+    Ui::filledRect(0, Ui::CONTENT_Y, Ui::W, Ui::CONTENT_H, true);
+    Ui::setInverted(true);
+  } else if (s_settings.readerTheme == 1) {
+    Ui::greyRect(0, Ui::CONTENT_Y, Ui::W, Ui::CONTENT_H, 13);
+  }
+  int16_t margin = marginPx();
+  String topTitle = (!s_chapters.empty())
+                        ? s_chapters[currentChapterIndex()].title
+                        : s_current.title;
+  Ui::text(margin, Ui::CONTENT_Y + 8, truncStr(topTitle, 34), 2, true);
+  Ui::text(Ui::W - margin - 52, Ui::CONTENT_Y + 8, "Menu", 1, true);
+  // Bookmark ribbon if a bookmark is on/near this page.
+  int curOff = currentCharOffset();
+  for (const auto &b : s_bookmarks) {
+    if ((int)b.charOffset >= curOff &&
+        (int)b.charOffset < curOff + 3000) {
+      Ui::filledRect(Ui::W - margin - 18, Ui::CONTENT_Y, 12, 34, true);
+      break;
+    }
+  }
+  Ui::hline(margin, Ui::CONTENT_Y + 44, Ui::W - 2 * margin);
+
+  int16_t lineH = lineHeightPx();
+  s_readingLineH = lineH;
+  int16_t y = Ui::CONTENT_Y + 52;
+  s_readingTextY = y;
+  if (highlightPick) {
+    Ui::text(margin, y, "Tap a line to highlight its paragraph", 1, true);
+    Ui::button(Ui::W - margin - 110, y - 6, 110, 36, "Cancel");
+    addHit(Ui::W - margin - 110, y - 6, 110, 36, HIT_BACK_ROW);
+    y += 36;
+    s_readingTextY = y;
+  }
+  for (int i = 0; i < s_linesPerPage; i++) {
+    int idx = s_lineOffset + i;
+    if (idx >= (int)s_lines.size()) break;
+    int16_t ly = y + i * lineH;
+    // Highlight shading behind highlighted lines (grayscale).
+    int lineOff = idx < (int)s_lineCharOffsets.size()
+                      ? s_lineCharOffsets[idx] : 0;
+    for (const auto &h : s_highlights) {
+      int hs = (int)h.charOffset;
+      int he = hs + (int)h.text.length();
+      if (lineOff >= hs - 40 && lineOff < he) {
+        Ui::greyRect(margin - 4, ly - 2, Ui::W - 2 * margin + 8,
+                     lineH, s_settings.readerTheme == 2 ? 4 : 11);
+        break;
+      }
+    }
+    String line = s_lines[idx];
+    if (s_settings.readerJustify && line.length() > 0) {
+      bool paraEnd = idx + 1 >= (int)s_lines.size() ||
+                     s_lines[idx + 1].length() == 0;
+      if (!paraEnd)
+        line = String(readerfeat::justifyLine(
+                          std::string(line.c_str()), (size_t)s_maxChars)
+                          .c_str());
+    }
+    Ui::text(margin, ly, line, s_fontSize);
+  }
+
+  int pct = readerPagePct();
+  int mins = readerMinutesLeft();
+  int totalPages = s_linesPerPage > 0
+                       ? (((int)s_lines.size() + s_linesPerPage - 1) /
+                          s_linesPerPage)
+                       : 1;
+  if (totalPages < 1) totalPages = 1;
+  int pageNo = s_linesPerPage > 0 ? (s_lineOffset / s_linesPerPage) + 1 : 1;
+  if (s_lineOffset >= maxLineOffset() && totalPages > 1) pageNo = totalPages;
+  if (pageNo > totalPages) pageNo = totalPages;
+  int16_t barY = Ui::H - Ui::NAV_BAR_H - 38;
+  Ui::progressBar(margin, barY, Ui::W - 2 * margin, 10, pct / 100.0f);
+  String footer = String(pct) + "%  •  " + String(mins) + " min left";
+  if (!s_scrollMode)
+    footer += "  •  Page " + String(pageNo) + "/" + String(totalPages);
+  footer += "  •  tap middle for menu";
+  Ui::text(margin, Ui::H - Ui::NAV_BAR_H - 22, truncStr(footer, 64), 1);
+  Ui::setInverted(false);
+}
+
+// Generic sub-list: header + rows + paging. Caller draws row text
+// via the row lambda index; hits recorded with itemId (+deleteId).
+template <typename RowFn>
+void drawSubList(const String &title, int count, int16_t rowH,
+                 int itemId, int deleteId, RowFn rowFn,
+                 int16_t bottomReserve = 0) {
+  Ui::header(title);
+  int16_t y = Ui::CONTENT_Y + 56;
+  if (s_notice.length() > 0) {
+    int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, s_notice, 1);
+    y += n * 12 + 6;
+    s_notice = "";
+  }
+  int16_t bottom = Ui::H - Ui::NAV_BAR_H - 52 - bottomReserve;
+  int perPage = (bottom - y) / rowH;
+  if (perPage < 1) perPage = 1;
+  int pages = count > 0 ? (count + perPage - 1) / perPage : 1;
+  if (s_listPage >= pages) s_listPage = pages - 1;
+  if (s_listPage < 0) s_listPage = 0;
+  if (count == 0) {
+    Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, "Nothing here yet.", 1);
+  }
+  for (int r = 0; r < perPage; r++) {
+    int pos = s_listPage * perPage + r;
+    if (pos >= count) break;
+    int16_t rowY = y + r * rowH;
+    Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8, false);
+    rowFn(pos, rowY);
+    int16_t mainW = Ui::W - 2 * kMargin - (deleteId ? 52 : 0);
+    addHit(kMargin, rowY, mainW, rowH - 8, itemId, pos);
+    if (deleteId) {
+      Ui::text(Ui::W - kMargin - 34, rowY + 14, "X", 2, true);
+      addHit(Ui::W - kMargin - 52, rowY, 52, rowH - 8, deleteId, pos);
+    }
+  }
+  drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+}
+
+void drawMenu() {
+  Ui::header(truncStr(s_current.title, 26));
+  int16_t y = Ui::CONTENT_Y + 56;
+  if (s_notice.length() > 0) {
+    int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, s_notice, 1);
+    y += n * 12 + 6;
+    s_notice = "";
+  }
+  String items[] = {
+      "Contents",
+      "Add bookmark",
+      "Bookmarks (" + String((int)s_bookmarks.size()) + ")",
+      "Highlight paragraph",
+      "Highlights & Notes (" + String((int)s_highlights.size()) + ")",
+      "Search in book",
+      "Look up word",
+      "Appearance (Aa)",
+      "Book details",
+      "Library",
+      "Back to page",
+  };
+  const int16_t rowH = 58;
+  for (int i = 0; i < 11; i++) {
+    int16_t rowY = y + i * rowH;
+    if (rowY + rowH > Ui::H - Ui::NAV_BAR_H) break;
+    Ui::button(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 10, items[i]);
+    addHit(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 10, HIT_MENU_ITEM, i);
+  }
+}
+
+void drawKeyboard() {
+  Ui::header(s_kbTitle);
+  int16_t y = Ui::CONTENT_Y + 56;
+  Ui::rect(kMargin, y, Ui::W - 2 * kMargin, 64, false);
+  Ui::textWrapped(kMargin + 10, y + 10, Ui::W - 2 * kMargin - 20,
+                  s_kbText.length() > 0 ? s_kbText : "Type...", 2);
+  static const char *rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+  const int16_t gap = 6, keyH = 56;
+  int16_t rowY[3] = {196, 260, 324};
+  int keyIndex = 0;
+  for (int r = 0; r < 3; r++) {
+    String row = rows[r];
+    int n = row.length();
+    int16_t keyW = (Ui::W - 2 * kMargin - (n - 1) * gap) / n;
+    for (int i = 0; i < n; i++) {
+      int16_t kx = kMargin + i * (keyW + gap);
+      String label;
+      label += (char)(row[i] - 'a' + 'A');
+      Ui::button(kx, rowY[r], keyW, keyH, label);
+      addHit(kx, rowY[r], keyW, keyH, HIT_KEY, keyIndex++);
+    }
+  }
+  int16_t by = 388;
+  Ui::button(kMargin, by, 240, keyH, "Space");
+  addHit(kMargin, by, 240, keyH, HIT_KEY, 100);
+  Ui::button(kMargin + 248, by, 118, keyH, "Bksp");
+  addHit(kMargin + 248, by, 118, keyH, HIT_KB_BACK);
+  Ui::button(kMargin + 374, by, 142, keyH, "Done");
+  addHit(kMargin + 374, by, 142, keyH, HIT_KB_DONE);
+  if (s_kbPurpose == 1) {
+    Ui::button(kMargin, by + 72, Ui::W - 2 * kMargin, 52,
+               "Skip note — save highlight");
+    addHit(kMargin, by + 72, Ui::W - 2 * kMargin, 52, HIT_KB_SKIP);
+  }
+  Ui::footerHint("Tap keys to type, Done to finish.");
+}
+
+char keyboardCharForIndex(int idx) {
+  static const char *rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+  if (idx == 100) return ' ';
+  for (int r = 0; r < 3; r++) {
+    int n = (int)strlen(rows[r]);
+    if (idx < n) return rows[r][idx];
+    idx -= n;
+  }
+  return '\0';
+}
+
+void drawAppearance() {
+  Ui::header("Appearance");
+  struct Row { String label, value; };
+  String spacing = s_settings.readerLineSpacing == 0 ? "Tight"
+                   : s_settings.readerLineSpacing >= 2 ? "Wide" : "Normal";
+  String margins = s_settings.readerMargin == 0 ? "Narrow"
+                   : s_settings.readerMargin >= 2 ? "Wide" : "Normal";
+  String theme = s_settings.readerTheme == 2 ? "Dark"
+                 : s_settings.readerTheme == 1 ? "Grey" : "White";
+  Row rows[] = {
+      {"Font size", s_fontSize <= 1 ? "Small" : s_fontSize >= 3 ? "Large" : "Medium"},
+      {"Line spacing", spacing},
+      {"Margins", margins},
+      {"Justify text", s_settings.readerJustify ? "On" : "Off"},
+      {"Theme", theme},
+      {"Page turn", s_settings.readerPageAnim == 1 ? "Flash" : "None"},
+      {"Reader mode", s_scrollMode ? "Scroll" : "Page"},
+      {"Reading goal", String(s_settings.readingGoalMin) + " min/day"},
+      {"Back to page", ">"},
+  };
+  int16_t y = Ui::CONTENT_Y + 56;
+  const int16_t rowH = 62;
+  for (int i = 0; i < 9; i++) {
+    int16_t rowY = y + i * rowH;
+    Ui::text(kMargin, rowY + 10, rows[i].label, 2);
+    int16_t vw = rows[i].value.length() * Ui::charWidth(2);
+    Ui::text(Ui::W - kMargin - vw, rowY + 10, rows[i].value, 2, true);
+    Ui::hline(kMargin, rowY + rowH - 12, Ui::W - 2 * kMargin);
+    addHit(kMargin, rowY, Ui::W - 2 * kMargin, rowH, HIT_APPEAR_ROW, i);
+  }
+  Ui::footerHint("Tap a row to change it. Applies right away.");
+}
+
+void drawDetail() {
+  const ReaderBook *b = findBook(s_detailFilename);
+  Ui::header("Book details");
+  if (!b) {
+    Ui::text(kMargin, Ui::CONTENT_Y + 64, "Book not found.", 2);
+    return;
+  }
+  int16_t y = Ui::CONTENT_Y + 56;
+  drawCoverPlaceholder(kMargin, y, 150, 210, *b, true);
+  int16_t tx = kMargin + 166;
+  Ui::textWrapped(tx, y, Ui::W - tx - kMargin, b->title, 2);
+  y += 76;
+  if (b->author.length() > 0) {
+    Ui::text(tx, y, truncStr(b->author, 30), 1);
+    y += 22;
+  }
+  Ui::text(tx, y, bookSubLine(*b), 1);
+  y += 22;
+  Ui::text(tx, y, progressLine(*b), 1);
+  y += 22;
+  Ui::progressBar(tx, y, Ui::W - tx - kMargin, 8, b->progressPct / 100.0f);
+  y = Ui::CONTENT_Y + 56 + 226;
+  struct Btn { String label; int id; };
+  Btn btns[] = {
+      {b->onCard ? "Open book" : "Download book", HIT_DETAIL_OPEN},
+      {"Status: " + statusLabel(b->status), HIT_DETAIL_STATUS},
+      {"Shelf: " + (b->shelf.length() > 0 ? b->shelf : String("None")),
+       HIT_DETAIL_SHELF},
+      {"Export highlights & bookmarks", HIT_DETAIL_EXPORT},
+      {"Back", HIT_BACK_ROW},
+  };
+  for (int i = 0; i < 5; i++) {
+    int16_t rowY = y + i * 64;
+    Ui::button(kMargin, rowY, Ui::W - 2 * kMargin, 52,
+               truncStr(btns[i].label, 40));
+    addHit(kMargin, rowY, Ui::W - 2 * kMargin, 52, btns[i].id);
+  }
+  if (s_notice.length() > 0) {
+    Ui::textWrapped(kMargin, y + 5 * 64 + 4, Ui::W - 2 * kMargin,
+                    s_notice, 1);
+    s_notice = "";
+  }
+}
+
+bool s_wordsPageMode = false;
+std::vector<String> s_shownWords;
+void drawWords() {
+  // Two modes: saved words, or words on the current page.
+  std::vector<String> words;
+  if (s_wordsPageMode && s_open) {
+    String pageText;
+    for (int i = 0; i < s_linesPerPage; i++) {
+      int idx = s_lineOffset + i;
+      if (idx >= (int)s_lines.size()) break;
+      pageText += s_lines[idx] + " ";
+    }
+    auto ws = readerfeat::wordsOnPage(std::string(pageText.c_str()), 80);
+    for (const auto &w : ws) words.push_back(String(w.c_str()));
+  } else {
+    words = s_savedWords;
+  }
+  Ui::header(s_wordsPageMode ? "Words on this page" : "Saved words");
+  int16_t y = Ui::CONTENT_Y + 52;
+  Ui::button(kMargin, y, 240, 44,
+             s_wordsPageMode ? "Saved words" : "Words on page");
+  addHit(kMargin, y, 240, 44, HIT_WORD_ITEM, -2);
+  Ui::button(kMargin + 252, y, 240, 44, "Type a word");
+  addHit(kMargin + 252, y, 240, 44, HIT_WORD_TYPE);
+  y += 54;
+  int16_t bottom = Ui::H - Ui::NAV_BAR_H - 52;
+  const int16_t rowH = 58;
+  int perPage = (bottom - y) / rowH;
+  if (perPage < 1) perPage = 1;
+  int pages = words.empty() ? 1 : ((int)words.size() + perPage - 1) / perPage;
+  if (s_listPage >= pages) s_listPage = pages - 1;
+  if (s_listPage < 0) s_listPage = 0;
+  if (words.empty())
+    Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin,
+                    s_wordsPageMode
+                        ? "Open a book first, then tap a word here."
+                        : "No saved words yet. Look up a word while "
+                          "reading and save it for later.", 1);
+  for (int r = 0; r < perPage; r++) {
+    int pos = s_listPage * perPage + r;
+    if (pos >= (int)words.size()) break;
+    int16_t rowY = y + r * rowH;
+    Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8, false);
+    Ui::text(kMargin + 10, rowY + 8, words[pos], 2, true);
+    const char *def = readerfeat::lookupWord(
+        std::string(words[pos].c_str()));
+    Ui::text(kMargin + 10, rowY + 32,
+             truncStr(def ? String(def) : String("Not in offline dictionary"),
+                      58), 1);
+    addHit(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8,
+           HIT_WORD_ITEM, pos);
+  }
+  s_shownWords = words;  // for tap handling
+  drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+}
+
+void drawWordDetail() {
+  Ui::header(truncStr(s_wordDetail, 26));
+  int16_t y = Ui::CONTENT_Y + 64;
+  const char *def = readerfeat::lookupWord(
+      std::string(s_wordDetail.c_str()));
+  if (def) {
+    int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin,
+                            String(def), 2);
+    y += n * 24 + 24;
+  } else {
+    int n = Ui::textWrapped(
+        kMargin, y, Ui::W - 2 * kMargin,
+        "Not in the small offline dictionary. Save it and look it "
+        "up later on your phone.", 2);
+    y += n * 24 + 24;
+  }
+  bool saved = false;
+  for (const auto &w : s_savedWords)
+    if (w == s_wordDetail) saved = true;
+  Ui::button(kMargin, y, Ui::W - 2 * kMargin, 52,
+             saved ? "Remove from saved words" : "Save word for later");
+  addHit(kMargin, y, Ui::W - 2 * kMargin, 52, HIT_WORD_SAVE);
+  y += 64;
+  Ui::button(kMargin, y, Ui::W - 2 * kMargin, 52, "Back");
+  addHit(kMargin, y, Ui::W - 2 * kMargin, 52, HIT_BACK_ROW);
+}
+
+
+// ------------------------------------------------ sub-screen taps
+bool s_shelfAssignPending = false;
+
+void syncSettingsOut(Settings &settings) {
+  settings = s_settings;
+  Store::saveSettings(settings);
+}
+void repaginateKeepingPlace() {
+  int off = currentCharOffset();
+  repaginate();
+  jumpToCharOffset(off);
+}
+void goView(RView v) {
+  s_view = v;
+  s_listPage = 0;
+}
+
+int openBookAtIndex(int index, Settings &settings) {
+  if (index < 0 || index >= (int)s_cachedList.size()) return 1;
+  ReaderBook b = s_cachedList[index];
+  if (!b.onCard) {
+    BookInfo info;
+    info.title = b.title;
+    info.file = b.filename;
+    for (const auto &h : s_cachedHosted)
+      if (baseName(h.file) == b.filename) info = h;
+    if (info.url.length() == 0) {
+      s_notice = "No download URL for this book.";
+      return 1;
+    }
+    if (downloadBook(info)) {
+      s_notice = "Downloaded " + b.title + ".";
+      readerListBooks(s_cachedHosted);
+    } else {
+      s_notice = "Download failed.";
+    }
+    return 1;
+  }
+  readerOpenBook(b, settings);
+  return 1;
+}
+
+void saveHighlightWithNote(const String &note) {
+  readerfeat::Highlight h;
+  h.charOffset = (size_t)(s_pendingHighlightOffset < 0
+                              ? 0 : s_pendingHighlightOffset);
+  h.text = s_pendingHighlight.c_str();
+  h.note = note.c_str();
+  s_highlights.push_back(h);
+  std::sort(s_highlights.begin(), s_highlights.end(),
+            [](const readerfeat::Highlight &a,
+               const readerfeat::Highlight &b) {
+              return a.charOffset < b.charOffset;
+            });
+  saveAnnotations();
+  s_notice = "Highlight saved.";
+  goView(RView::Highlights);
+}
+
+void runSearch() {
+  s_searchHits = readerfeat::searchText(std::string(s_text.c_str()),
+                                        std::string(s_searchQuery.c_str()));
+  s_searchIdx = -1;
+}
+void jumpToSearchHit(int idx) {
+  if (s_searchHits.empty()) return;
+  if (idx < 0) idx = (int)s_searchHits.size() - 1;
+  if (idx >= (int)s_searchHits.size()) idx = 0;
+  s_searchIdx = idx;
+  jumpToCharOffset((int)s_searchHits[idx].charOffset);
+  s_view = RView::Reading;
+}
+
+void cycleShelfForDetail(Settings &settings) {
+  (void)settings;
+  const ReaderBook *b = findBook(s_detailFilename);
+  if (!b) return;
+  String cur = b->shelf;
+  // None -> shelf[0] -> ... -> shelf[n-1] -> New shelf... -> None
+  int pos = -1;
+  for (int i = 0; i < (int)s_shelves.size(); i++)
+    if (s_shelves[i] == cur) pos = i;
+  loadLibrary();
+  LibMeta &m = metaFor(s_detailFilename);
+  if (cur.length() == 0 && !s_shelves.empty()) {
+    m.shelf = s_shelves[0];
+  } else if (pos >= 0 && pos + 1 < (int)s_shelves.size()) {
+    m.shelf = s_shelves[pos + 1];
+  } else if (pos >= 0 || s_shelves.empty()) {
+    // Last shelf (or none exist): offer creating a new one.
+    s_shelfAssignPending = true;
+    s_kbPurpose = 2;
+    s_kbTitle = "New shelf";
+    s_kbText = "";
+    goView(RView::Keyboard);
+    return;
+  }
+  saveLibrary();
+  readerListBooks(s_cachedHosted);
+}
+
+int handleMenuItem(int item, Settings &settings) {
+  (void)settings;
+  switch (item) {
+    case 0: buildToc(); goView(RView::Toc); break;
+    case 1: {  // Add bookmark
+      readerfeat::Bookmark bm;
+      bm.charOffset = (size_t)currentCharOffset();
+      bm.pct = readerPagePct();
+      bm.snippet = readerfeat::snippetAround(
+          std::string(s_text.c_str()), bm.charOffset, 50);
+      if (readerfeat::addBookmark(s_bookmarks, bm)) {
+        saveAnnotations();
+        s_notice = "Bookmark added at " + String(bm.pct) + "%.";
+      } else {
+        s_notice = "Already bookmarked near here.";
+      }
+      break;  // stay in menu, notice shows
+    }
+    case 2: goView(RView::Bookmarks); break;
+    case 3: s_view = RView::HighlightPick; break;
+    case 4: goView(RView::Highlights); break;
+    case 5:
+      if (s_searchQuery.length() > 0 && !s_searchHits.empty()) {
+        goView(RView::Search);
+      } else {
+        s_kbPurpose = 0;
+        s_kbTitle = "Search in book";
+        s_kbText = s_searchQuery;
+        goView(RView::Keyboard);
+      }
+      break;
+    case 6:
+      s_wordsPageMode = true;
+      s_wordFromReading = true;
+      goView(RView::Words);
+      break;
+    case 7: s_view = RView::Appearance; break;
+    case 8:
+      s_detailFilename = s_current.filename;
+      s_detailFromReading = true;
+      s_view = RView::Detail;
+      break;
+    case 9: readerCloseBook(); break;  // to library
+    case 10: s_view = RView::Reading; break;
+    default: break;
+  }
+  return 1;
+}
+
+int handleAppearanceRow(int row, Settings &settings) {
+  bool repaginateNeeded = false;
+  switch (row) {
+    case 0:
+      s_fontSize = s_fontSize >= 3 ? 1 : (uint8_t)(s_fontSize + 1);
+      s_settings.fontSize = s_fontSize;
+      repaginateNeeded = true;
+      break;
+    case 1:
+      s_settings.readerLineSpacing =
+          (uint8_t)((s_settings.readerLineSpacing + 1) % 3);
+      repaginateNeeded = true;
+      break;
+    case 2:
+      s_settings.readerMargin = (uint8_t)((s_settings.readerMargin + 1) % 3);
+      repaginateNeeded = true;
+      break;
+    case 3: s_settings.readerJustify = !s_settings.readerJustify; break;
+    case 4:
+      s_settings.readerTheme = (uint8_t)((s_settings.readerTheme + 1) % 3);
+      break;
+    case 5:
+      s_settings.readerPageAnim =
+          (uint8_t)((s_settings.readerPageAnim + 1) % 2);
+      break;
+    case 6:
+      s_scrollMode = !s_scrollMode;
+      s_settings.readerScrollMode = s_scrollMode;
+      repaginateNeeded = true;
+      break;
+    case 7: {
+      static const uint8_t goals[] = {5, 10, 20, 30, 45, 60};
+      int gi = 2;
+      for (int i = 0; i < 6; i++)
+        if (goals[i] == s_settings.readingGoalMin) gi = i;
+      s_settings.readingGoalMin = goals[(gi + 1) % 6];
+      break;
+    }
+    case 8: s_view = RView::Reading; break;
+    default: break;
+  }
+  syncSettingsOut(settings);
+  if (repaginateNeeded && s_open) repaginateKeepingPlace();
+  return 1;
+}
+
+int handleKeyboardDone(Settings &settings) {
+  String text = s_kbText;
+  text.trim();
+  switch (s_kbPurpose) {
+    case 0:  // search
+      s_searchQuery = text;
+      runSearch();
+      goView(RView::Search);
+      break;
+    case 1:  // highlight note
+      saveHighlightWithNote(text);
+      break;
+    case 2: {  // new shelf
+      if (text.length() > 0) {
+        loadLibrary();
+        bool exists = false;
+        for (const auto &sh : s_shelves)
+          if (sh == text) exists = true;
+        if (!exists && s_shelves.size() < 20) s_shelves.push_back(text);
+        if (s_shelfAssignPending && s_detailFilename.length() > 0)
+          metaFor(s_detailFilename).shelf = text;
+        saveLibrary();
+        readerListBooks(s_cachedHosted);
+        s_notice = "Shelf \"" + text + "\" ready.";
+      }
+      s_shelfAssignPending = false;
+      s_view = s_detailFilename.length() > 0 && s_detailFromReading == false
+                   ? RView::Detail
+                   : (s_open ? RView::Menu : RView::Shelves);
+      if (!s_open && s_detailFilename.length() == 0) s_view = RView::Shelves;
+      break;
+    }
+    case 3: {  // type a word
+      std::string w = readerfeat::cleanWord(std::string(text.c_str()));
+      s_wordDetail = String(w.c_str());
+      s_view = RView::WordDetail;
+      break;
+    }
+    default: s_view = RView::Library; break;
+  }
+  (void)settings;
+  return 1;
+}
+
+int handleHit(const Hit &hit, Settings &settings) {
+  switch (hit.id) {
+    case HIT_UPLOAD: return 2;
+    case HIT_CONTINUE: {
+      const ReaderBook *b = findBook(s_continueFilename);
+      if (b) return openBookAtIndex((int)(b - &s_cachedList[0]), settings);
+      return 1;
+    }
+    case HIT_BOOK: return openBookAtIndex(hit.index, settings);
+    case HIT_BOOK_INFO:
+      if (hit.index >= 0 && hit.index < (int)s_cachedList.size()) {
+        s_detailFilename = s_cachedList[hit.index].filename;
+        s_detailFromReading = false;
+        s_view = RView::Detail;
+      }
+      return 1;
+    case HIT_VIEW_TOGGLE:
+      s_settings.libraryCoverView = !s_settings.libraryCoverView;
+      s_listPage = 0;
+      syncSettingsOut(settings);
+      return 1;
+    case HIT_SORT:
+      s_settings.librarySort = (uint8_t)((s_settings.librarySort + 1) % 3);
+      s_listPage = 0;
+      syncSettingsOut(settings);
+      readerListBooks(s_cachedHosted);
+      return 1;
+    case HIT_FILTER:
+      s_settings.libraryFilter =
+          (uint8_t)((s_settings.libraryFilter + 1) % 4);
+      s_listPage = 0;
+      syncSettingsOut(settings);
+      return 1;
+    case HIT_SHELVES: goView(RView::Shelves); return 1;
+    case HIT_WORDS:
+      s_wordsPageMode = false;
+      s_wordFromReading = false;
+      goView(RView::Words);
+      return 1;
+    case HIT_SHELF_CHIP: {
+      // Cycle All -> each shelf -> All.
+      if (s_shelfFilter.length() == 0 && !s_shelves.empty()) {
+        s_shelfFilter = s_shelves[0];
+      } else {
+        int pos = -1;
+        for (int i = 0; i < (int)s_shelves.size(); i++)
+          if (s_shelves[i] == s_shelfFilter) pos = i;
+        s_shelfFilter = (pos >= 0 && pos + 1 < (int)s_shelves.size())
+                            ? s_shelves[pos + 1] : String("");
+      }
+      s_listPage = 0;
+      return 1;
+    }
+    case HIT_PAGE_PREV: if (s_listPage > 0) s_listPage--; return 1;
+    case HIT_PAGE_NEXT: s_listPage++; return 1;
+    case HIT_MENU_ITEM: return handleMenuItem(hit.index, settings);
+    case HIT_TOC_ITEM:
+      if (hit.index >= 0 && hit.index < (int)s_toc.size()) {
+        jumpToCharOffset((int)s_toc[hit.index].charOffset);
+        s_view = RView::Reading;
+      }
+      return 1;
+    case HIT_BOOKMARK_ITEM:
+      if (hit.index >= 0 && hit.index < (int)s_bookmarks.size()) {
+        jumpToCharOffset((int)s_bookmarks[hit.index].charOffset);
+        s_view = RView::Reading;
+      }
+      return 1;
+    case HIT_BOOKMARK_DEL:
+      if (hit.index >= 0 && hit.index < (int)s_bookmarks.size()) {
+        s_bookmarks.erase(s_bookmarks.begin() + hit.index);
+        saveAnnotations();
+        s_notice = "Bookmark removed.";
+      }
+      return 1;
+    case HIT_ADD_BOOKMARK: return handleMenuItem(1, settings);
+    case HIT_HIGHLIGHT_ITEM:
+      if (hit.index >= 0 && hit.index < (int)s_highlights.size()) {
+        jumpToCharOffset((int)s_highlights[hit.index].charOffset);
+        s_view = RView::Reading;
+      }
+      return 1;
+    case HIT_HIGHLIGHT_DEL:
+      if (hit.index >= 0 && hit.index < (int)s_highlights.size()) {
+        s_highlights.erase(s_highlights.begin() + hit.index);
+        saveAnnotations();
+        s_notice = "Highlight removed.";
+      }
+      return 1;
+    case HIT_EXPORT:
+    case HIT_DETAIL_EXPORT: {
+      const ReaderBook *b = hit.id == HIT_EXPORT
+                                ? &s_current
+                                : findBook(s_detailFilename);
+      if (!b) return 1;
+      String path;
+      if (s_open && b->filename == s_current.filename) {
+        path = exportAnnotations(*b, s_highlights, s_bookmarks);
+      } else {
+        auto keepMarks = s_bookmarks;
+        auto keepHls = s_highlights;
+        loadAnnotations(b->filename);
+        path = exportAnnotations(*b, s_highlights, s_bookmarks);
+        s_bookmarks = keepMarks;
+        s_highlights = keepHls;
+      }
+      s_notice = path.length() > 0
+                     ? "Exported to " + path
+                     : "Export needs an SD card.";
+      return 1;
+    }
+    case HIT_SEARCH_ITEM:
+      jumpToSearchHit(hit.index);
+      return 1;
+    case HIT_SEARCH_NEW:
+      s_kbPurpose = 0;
+      s_kbTitle = "Search in book";
+      s_kbText = s_searchQuery;
+      goView(RView::Keyboard);
+      return 1;
+    case HIT_SEARCH_PREV: jumpToSearchHit(s_searchIdx - 1); return 1;
+    case HIT_SEARCH_NEXT: jumpToSearchHit(s_searchIdx + 1); return 1;
+    case HIT_KEY: {
+      char c = keyboardCharForIndex(hit.index);
+      int cap = s_kbPurpose == 0 ? 40 : s_kbPurpose == 2 ? 24
+                : s_kbPurpose == 3 ? 32 : 140;
+      if (c && (int)s_kbText.length() < cap) s_kbText += c;
+      return 1;
+    }
+    case HIT_KB_BACK:
+      if (s_kbText.length() > 0)
+        s_kbText.remove(s_kbText.length() - 1);
+      return 1;
+    case HIT_KB_DONE: return handleKeyboardDone(settings);
+    case HIT_KB_SKIP: saveHighlightWithNote(""); return 1;
+    case HIT_APPEAR_ROW: return handleAppearanceRow(hit.index, settings);
+    case HIT_DETAIL_OPEN: {
+      const ReaderBook *b = findBook(s_detailFilename);
+      if (b) return openBookAtIndex((int)(b - &s_cachedList[0]), settings);
+      return 1;
+    }
+    case HIT_DETAIL_STATUS: {
+      loadLibrary();
+      LibMeta &m = metaFor(s_detailFilename);
+      m.status = (uint8_t)((m.status + 1) % 3);
+      if (m.status == 2) m.progressPct = 100;
+      saveLibrary();
+      readerListBooks(s_cachedHosted);
+      return 1;
+    }
+    case HIT_DETAIL_SHELF: cycleShelfForDetail(settings); return 1;
+    case HIT_SHELF_ITEM:
+      if (hit.index >= 0 && hit.index < (int)s_shelves.size()) {
+        s_shelfFilter = s_shelves[hit.index];
+        s_listPage = 0;
+        s_view = RView::Library;
+      }
+      return 1;
+    case HIT_SHELF_NEW:
+      s_shelfAssignPending = false;
+      s_detailFilename = "";
+      s_kbPurpose = 2;
+      s_kbTitle = "New shelf";
+      s_kbText = "";
+      goView(RView::Keyboard);
+      return 1;
+    case HIT_SHELF_DEL:
+      if (hit.index >= 0 && hit.index < (int)s_shelves.size()) {
+        String gone = s_shelves[hit.index];
+        s_shelves.erase(s_shelves.begin() + hit.index);
+        loadLibrary();
+        for (auto &m : s_metas)
+          if (m.shelf == gone) m.shelf = "";
+        if (s_shelfFilter == gone) s_shelfFilter = "";
+        saveLibrary();
+        readerListBooks(s_cachedHosted);
+        s_notice = "Shelf removed; books kept.";
+      }
+      return 1;
+    case HIT_WORD_ITEM:
+      if (hit.index == -2) {
+        s_wordsPageMode = !s_wordsPageMode;
+        s_listPage = 0;
+      } else if (hit.index >= 0 && hit.index < (int)s_shownWords.size()) {
+        s_wordDetail = s_shownWords[hit.index];
+        s_view = RView::WordDetail;
+      }
+      return 1;
+    case HIT_WORD_TYPE:
+      s_kbPurpose = 3;
+      s_kbTitle = "Look up word";
+      s_kbText = "";
+      goView(RView::Keyboard);
+      return 1;
+    case HIT_WORD_SAVE: {
+      loadLibrary();
+      bool saved = false;
+      for (int i = 0; i < (int)s_savedWords.size(); i++) {
+        if (s_savedWords[i] == s_wordDetail) {
+          s_savedWords.erase(s_savedWords.begin() + i);
+          saved = true;
+          break;
+        }
+      }
+      if (!saved && s_wordDetail.length() > 0)
+        s_savedWords.push_back(s_wordDetail);
+      saveLibrary();
+      return 1;
+    }
+    case HIT_BACK_ROW:
+      if (s_view == RView::Detail)
+        s_view = s_detailFromReading && s_open ? RView::Menu
+                                               : RView::Library;
+      else if (s_view == RView::WordDetail)
+        goView(RView::Words);
+      else if (s_view == RView::HighlightPick)
+        s_view = RView::Menu;
+      else if (s_open)
+        s_view = RView::Menu;
+      else
+        s_view = RView::Library;
+      return 1;
+    default: return 0;
+  }
+}
+
+
 }  // namespace
 
 // ------------------------------------------------------------------ public API
+void readerSyncSettings(const Settings &settings) {
+  // Keep the open book's font/mode in step with Settings.
+  bool fontChanged = settings.fontSize != s_fontSize;
+  s_settings = settings;
+  s_scrollMode = settings.readerScrollMode;
+  if (s_open && fontChanged) {
+    s_fontSize = settings.fontSize;
+    int off = currentCharOffset();
+    repaginate();
+    jumpToCharOffset(off);
+  } else {
+    s_fontSize = settings.fontSize;
+  }
+}
+
+void readerSetTodayKey(const String &todayKey) { s_todayKey = todayKey; }
+
 std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks) {
   s_cachedHosted = hostedBooks;
+  loadLibrary();
   std::vector<ReaderBook> list;
   std::vector<String> onCardNames;
+  bool metaDirty = false;
+
+  auto applyMeta = [&](ReaderBook &b, long fileMtime) {
+    LibMeta &m = metaFor(b.filename);
+    if (m.title.length() == 0) { m.title = b.title; metaDirty = true; }
+    if (m.author.length() == 0 && b.author.length() > 0) {
+      m.author = b.author;
+      metaDirty = true;
+    }
+    if (b.title.length() == 0) b.title = m.title;
+    if (b.author.length() == 0) b.author = m.author;
+    if (m.added == 0) {
+      m.added = fileMtime > 0 ? fileMtime : ++s_counter;
+      metaDirty = true;
+    }
+    int legacyPct = savedProgressPct(b.filename);
+    if (legacyPct > m.progressPct) {
+      m.progressPct = legacyPct;
+      metaDirty = true;
+    }
+    if (m.progressPct >= 99 && m.status != 2) {
+      m.status = 2;
+      metaDirty = true;
+    } else if (m.progressPct > 0 && m.status == 0) {
+      m.status = 1;
+      metaDirty = true;
+    }
+    b.progressPct = m.progressPct;
+    b.estMinutesLeft = m.estMinutesLeft;
+    b.status = m.status;
+    b.shelf = m.shelf;
+    b.lastOpened = m.lastOpened;
+    b.added = m.added;
+  };
 
   if (Store::sdAvailable()) {
     File dir = SD.open(BOOKS_DIR);
@@ -959,26 +2573,38 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
       while (true) {
         File entry = dir.openNextFile();
         if (!entry) break;
-        String name = entry.name();
-        // SD library may return the full path; keep the basename.
-        name = baseName(name);
+        String name = baseName(String(entry.name()));
+        bool isDir = entry.isDirectory();
+        long mtime = (long)entry.getLastWrite();
+        entry.close();
+        if (isDir || name.startsWith(".")) continue;
         bool isEpub = endsWithIgnoreCase(name, ".epub");
         bool isTxt = endsWithIgnoreCase(name, ".txt");
         bool isPdf = endsWithIgnoreCase(name, ".pdf");
-        entry.close();
         if (!isEpub && !isTxt && !isPdf) continue;
         ReaderBook b;
         b.filename = name;
         b.isEpub = isEpub;
         b.isPdf = isPdf;
         b.onCard = true;
-        b.progressPct = savedProgressPct(name);
         if (isEpub) {
-          String meta = epubTitleFromFile(bookPath(name));
+          String author;
+          bool hasCover = false;
+          String meta = epubMetaFromFile(bookPath(name), author, hasCover);
           b.title = meta.length() > 0 ? meta : stripExtension(name);
+          b.author = author;
+          b.hasCoverMeta = hasCover;
         } else {
-          b.title = stripExtension(name);
+          String stem = stripExtension(name);
+          int dash = stem.indexOf(" - ");
+          if (dash > 0) {
+            b.title = stem.substring(0, dash);
+            b.author = stem.substring(dash + 3);
+          } else {
+            b.title = stem;
+          }
         }
+        applyMeta(b, mtime);
         onCardNames.push_back(name);
         list.push_back(b);
       }
@@ -989,12 +2615,8 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
   for (const auto &h : hostedBooks) {
     String fn = baseName(h.file);
     bool already = false;
-    for (const auto &n : onCardNames) {
-      if (n == fn) {
-        already = true;
-        break;
-      }
-    }
+    for (const auto &n : onCardNames)
+      if (n == fn) already = true;
     if (already) continue;
     ReaderBook b;
     b.title = h.title.length() > 0 ? h.title : stripExtension(fn);
@@ -1002,12 +2624,33 @@ std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks
     b.isEpub = endsWithIgnoreCase(fn, ".epub");
     b.isPdf = endsWithIgnoreCase(fn, ".pdf");
     b.onCard = false;
-    b.progressPct = 0;
+    applyMeta(b, 0);
     list.push_back(b);
   }
 
-  s_cachedList = list;
-  return list;
+  // Sort for display (filter/shelf applied in drawLibrary).
+  std::vector<readerfeat::BookMeta> metas;
+  for (const auto &b : list) {
+    readerfeat::BookMeta m;
+    m.filename = b.filename.c_str();
+    m.title = b.title.c_str();
+    m.author = b.author.c_str();
+    m.shelf = b.shelf.c_str();
+    m.status = (readerfeat::BookStatus)b.status;
+    m.lastOpened = b.lastOpened;
+    m.added = b.added;
+    m.progressPct = b.progressPct;
+    m.onCard = b.onCard;
+    metas.push_back(m);
+  }
+  readerfeat::sortBookMetas(metas, s_settings.librarySort);
+  std::vector<ReaderBook> sorted;
+  for (const auto &m : metas)
+    for (const auto &b : list)
+      if (b.filename == String(m.filename.c_str())) sorted.push_back(b);
+  if (metaDirty) saveLibrary();
+  s_cachedList = sorted;
+  return sorted;
 }
 
 bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
@@ -1024,9 +2667,16 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   s_current = book;
   s_text = "";
   s_lines.clear();
+  s_lineCharOffsets.clear();
   s_chapters.clear();
   s_chapterStartChar.clear();
   g_chapterTitles.clear();
+  s_epubNav.clear();
+  s_spinePaths.clear();
+  s_spineCharOffsets.clear();
+  s_toc.clear();
+  s_searchHits.clear();
+  s_searchIdx = -1;
   s_lineOffset = 0;
   s_turns = 0;
   s_fullRefreshPending = false;
@@ -1036,14 +2686,17 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
     EpubResult r = loadEpub(path, s_text);
     if (r == EPUB_UNSUPPORTED) {
       s_notice = kEpubBlockedMsg;
-      Serial.println("[reader] EPUB blocked: unsupported ZIP compression method");
       s_text = "";
+      s_view = RView::Library;
       return false;
     }
     if (r != EPUB_OK) {
-      Serial.println("[reader] EPUB could not be parsed");
+      s_notice = "This EPUB could not be read.";
+      s_view = RView::Library;
       return false;
     }
+    if (s_epubAuthor.length() > 0) s_current.author = s_epubAuthor;
+    s_current.hasCoverMeta = s_epubHasCover;
     ok = true;
   } else if (book.isPdf) {
     g_chapterTitles.push_back(book.title);
@@ -1052,15 +2705,18 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
     if (r == PdfResult::ENCRYPTED) {
       s_notice = "This PDF is encrypted / password-protected — this "
                  "reader cannot open it.";
+      s_view = RView::Library;
       return false;
     }
     if (r == PdfResult::NO_TEXT) {
       s_notice = "No extractable text in this PDF — it may be scanned "
                  "images. Convert it to TXT or EPUB first.";
+      s_view = RView::Library;
       return false;
     }
     if (r != PdfResult::OK) {
       s_notice = "This PDF could not be read.";
+      s_view = RView::Library;
       return false;
     }
     ok = true;
@@ -1069,7 +2725,8 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
     s_chapterStartChar.push_back(0);
     ok = loadTxt(path, s_text);
     if (!ok) {
-      Serial.println("[reader] TXT could not be loaded");
+      s_notice = "This book could not be read.";
+      s_view = RView::Library;
       return false;
     }
   }
@@ -1078,8 +2735,27 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
   repaginate();
   restoreProgress();
   s_open = true;
+  buildToc();
+  loadAnnotations(book.filename);
+  s_openMillis = millis();
+  s_sessionPages = 0;
+  s_view = RView::Reading;
+
+  // Library metadata: last-opened, Continue Reading, status.
+  loadLibrary();
+  LibMeta &m = metaFor(book.filename);
+  m.title = s_current.title;
+  if (s_current.author.length() > 0) m.author = s_current.author;
+  m.lastOpened = ++s_counter;
+  m.progressPct = readerPagePct();
+  m.estMinutesLeft = readerMinutesLeft();
+  m.status = m.progressPct >= 99 ? 2 : 1;
+  s_current.status = m.status;
+  s_current.progressPct = m.progressPct;
+  s_current.estMinutesLeft = m.estMinutesLeft;
+  s_continueFilename = book.filename;
+  saveLibrary();
   Serial.print("[reader] opened ");
-  Serial.print(s_isPdf ? "PDF " : (s_isEpub ? "EPUB " : "TXT "));
   Serial.print(book.filename);
   Serial.print(" lines=");
   Serial.println((int)s_lines.size());
@@ -1087,199 +2763,323 @@ bool readerOpenBook(const ReaderBook &book, const Settings &settings) {
 }
 
 void readerCloseBook() {
-  if (!s_open) return;
+  if (!s_open) {
+    s_view = RView::Library;
+    return;
+  }
+  flushReadingStats();
   saveProgress();
+  loadLibrary();
+  LibMeta &m = metaFor(s_current.filename);
+  m.progressPct = readerPagePct();
+  m.estMinutesLeft = readerMinutesLeft();
+  if (m.progressPct >= 99) m.status = 2;
+  else if (m.status == 0) m.status = 1;
+  saveLibrary();
   s_open = false;
   s_text = "";
   s_lines.clear();
+  s_lineCharOffsets.clear();
   s_chapters.clear();
   s_chapterStartChar.clear();
   g_chapterTitles.clear();
+  s_toc.clear();
+  s_bookmarks.clear();
+  s_highlights.clear();
+  s_searchHits.clear();
   s_lineOffset = 0;
+  s_view = RView::Library;
+  s_listPage = 0;
   Serial.println("[reader] closed, progress saved");
+}
+
+bool readerBack() {
+  switch (s_view) {
+    case RView::Library: return false;
+    case RView::Reading:
+      readerCloseBook();
+      return true;
+    case RView::Menu:
+    case RView::Appearance:
+    case RView::HighlightPick:
+      s_view = RView::Reading;
+      return true;
+    case RView::Toc:
+    case RView::Bookmarks:
+    case RView::Highlights:
+    case RView::Search:
+      s_view = RView::Menu;
+      return true;
+    case RView::Keyboard:
+      if (s_kbPurpose == 0) s_view = RView::Menu;
+      else if (s_kbPurpose == 1) s_view = RView::HighlightPick;
+      else if (s_kbPurpose == 3) goView(RView::Words);
+      else s_view = s_open ? RView::Menu : RView::Shelves;
+      return true;
+    case RView::Detail:
+      s_view = s_detailFromReading && s_open ? RView::Menu
+                                             : RView::Library;
+      return true;
+    case RView::Shelves:
+      s_view = RView::Library;
+      return true;
+    case RView::Words:
+      s_view = s_wordFromReading && s_open ? RView::Menu
+                                           : RView::Library;
+      return true;
+    case RView::WordDetail:
+      goView(RView::Words);
+      return true;
+  }
+  return false;
 }
 
 void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
   Ui::clear();
+  Ui::setInverted(false);
   Ui::statusBar(timeStr, batteryPct, wifiConnected);
   s_rowHits.clear();
+  s_hits.clear();
+  s_uploadBtnY = -1;
+  loadLibrary();
 
-  if (s_open) {
-    s_uploadBtnY = -1;
-    // ---- reading page ----
-    String topTitle;
-    if (s_isEpub && !s_chapters.empty()) {
-      topTitle = s_chapters[currentChapterIndex()].title;
-    } else {
-      topTitle = s_current.title;
+  switch (s_view) {
+    case RView::Library:
+      drawLibrary();
+      Ui::footerHint("Tap a book to read, > for details/status/shelf");
+      break;
+    case RView::Reading:
+      if (s_open) drawReadingPage(false);
+      else drawLibrary();
+      break;
+    case RView::HighlightPick:
+      drawReadingPage(true);
+      break;
+    case RView::Menu: drawMenu(); break;
+    case RView::Appearance: drawAppearance(); break;
+    case RView::Detail: drawDetail(); break;
+    case RView::Keyboard: drawKeyboard(); break;
+    case RView::Toc:
+      drawSubList("Contents", (int)s_toc.size(), 58, HIT_TOC_ITEM, 0,
+                  [&](int pos, int16_t rowY) {
+                    int pct = s_text.length() > 0
+                                  ? (int)(s_toc[pos].charOffset * 100 /
+                                          (size_t)s_text.length())
+                                  : 0;
+                    Ui::text(kMargin + 10, rowY + 8,
+                             truncStr(String(s_toc[pos].title.c_str()), 38),
+                             2, true);
+                    Ui::text(kMargin + 10, rowY + 32,
+                             String(pct) + "% through the book", 1);
+                  });
+      Ui::footerHint("Tap a chapter to jump there.");
+      break;
+    case RView::Bookmarks:
+      drawSubList("Bookmarks", (int)s_bookmarks.size(), 72,
+                  HIT_BOOKMARK_ITEM, HIT_BOOKMARK_DEL,
+                  [&](int pos, int16_t rowY) {
+                    Ui::text(kMargin + 10, rowY + 6,
+                             String(s_bookmarks[pos].pct) + "%", 2, true);
+                    Ui::textWrapped(kMargin + 10, rowY + 32,
+                                    Ui::W - 2 * kMargin - 72,
+                                    truncStr(String(s_bookmarks[pos]
+                                                        .snippet.c_str()),
+                                             110),
+                                    1);
+                  });
+      Ui::footerHint("Tap to jump, X to remove. Add from the book menu.");
+      break;
+    case RView::Highlights: {
+      // Export button above the list (drawn after, hit on top).
+      drawSubList("Highlights & Notes", (int)s_highlights.size(), 88,
+                  HIT_HIGHLIGHT_ITEM, HIT_HIGHLIGHT_DEL,
+                  [&](int pos, int16_t rowY) {
+                    Ui::textWrapped(kMargin + 10, rowY + 6,
+                                    Ui::W - 2 * kMargin - 72,
+                                    truncStr(String(s_highlights[pos]
+                                                        .text.c_str()),
+                                             130),
+                                    1);
+                    if (s_highlights[pos].note.length() > 0)
+                      Ui::text(kMargin + 10, rowY + 56,
+                               truncStr("Note: " +
+                                            String(s_highlights[pos]
+                                                       .note.c_str()),
+                                        56),
+                               1, true);
+                  }, 54);
+      int16_t ey = Ui::H - Ui::NAV_BAR_H - 100;
+      Ui::button(kMargin, ey, Ui::W - 2 * kMargin, 44,
+                 "Export highlights & bookmarks (.txt)");
+      addHit(kMargin, ey, Ui::W - 2 * kMargin, 44, HIT_EXPORT);
+      break;
     }
-    Ui::text(kMargin, Ui::CONTENT_Y + 8, topTitle, 2, true);
-    Ui::hline(kMargin, Ui::CONTENT_Y + 44, Ui::W - 2 * kMargin);
-
-    int16_t lineH = 8 * s_fontSize + 4;
-    int16_t y = Ui::CONTENT_Y + 52;
-    for (int i = 0; i < s_linesPerPage; i++) {
-      int idx = s_lineOffset + i;
-      if (idx >= (int)s_lines.size()) break;
-      Ui::text(kMargin, y + i * lineH, s_lines[idx], s_fontSize);
+    case RView::Search: {
+      Ui::header("Search");
+      int16_t y = Ui::CONTENT_Y + 52;
+      Ui::text(kMargin, y,
+               "\"" + truncStr(s_searchQuery, 30) + "\" — " +
+                   String((int)s_searchHits.size()) + " matches",
+               2, true);
+      y += 34;
+      Ui::button(kMargin, y, 150, 44, "New search");
+      addHit(kMargin, y, 150, 44, HIT_SEARCH_NEW);
+      Ui::button(kMargin + 158, y, 150, 44, "< Prev");
+      addHit(kMargin + 158, y, 150, 44, HIT_SEARCH_PREV);
+      Ui::button(kMargin + 316, y, 150, 44, "Next >");
+      addHit(kMargin + 316, y, 150, 44, HIT_SEARCH_NEXT);
+      y += 56;
+      const int16_t rowH = 72;
+      int16_t bottom = Ui::H - Ui::NAV_BAR_H - 52;
+      int perPage = (bottom - y) / rowH;
+      if (perPage < 1) perPage = 1;
+      int pages = s_searchHits.empty()
+                      ? 1
+                      : ((int)s_searchHits.size() + perPage - 1) / perPage;
+      if (s_listPage >= pages) s_listPage = pages - 1;
+      if (s_listPage < 0) s_listPage = 0;
+      if (s_searchHits.empty())
+        Ui::text(kMargin, y, "No matches. Try another word.", 1);
+      for (int r = 0; r < perPage; r++) {
+        int pos = s_listPage * perPage + r;
+        if (pos >= (int)s_searchHits.size()) break;
+        int16_t rowY = y + r * rowH;
+        Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8,
+                 pos == s_searchIdx);
+        Ui::textWrapped(kMargin + 10, rowY + 8,
+                        Ui::W - 2 * kMargin - 20,
+                        truncStr(String(s_searchHits[pos].snippet.c_str()),
+                                 150),
+                        1);
+        addHit(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8,
+               HIT_SEARCH_ITEM, pos);
+      }
+      drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+      break;
     }
-
-    // Locked footer: page % + time left on every reading page.
-    int pct = readerPagePct();
-    int mins = readerMinutesLeft();
-    int totalPages = s_linesPerPage > 0
-                         ? (((int)s_lines.size() + s_linesPerPage - 1) / s_linesPerPage)
-                         : 1;
-    if (totalPages < 1) totalPages = 1;
-    int pageNo = s_linesPerPage > 0 ? (s_lineOffset / s_linesPerPage) + 1 : 1;
-    if (s_lineOffset >= maxLineOffset() && totalPages > 1) pageNo = totalPages;
-    if (pageNo > totalPages) pageNo = totalPages;
-    int16_t barY = Ui::H - Ui::NAV_BAR_H - 38;
-    Ui::progressBar(kMargin, barY, Ui::W - 2 * kMargin, 10, pct / 100.0f);
-    String footer = String(pct) + "%  •  " + String(mins) + " min left";
-    if (!s_scrollMode) {
-      footer += "  •  Page " + String(pageNo) + "/" + String(totalPages);
+    case RView::Shelves: {
+      Ui::header("Shelves");
+      int16_t y = Ui::CONTENT_Y + 52;
+      Ui::button(kMargin, y, Ui::W - 2 * kMargin, 48, "New shelf");
+      addHit(kMargin, y, Ui::W - 2 * kMargin, 48, HIT_SHELF_NEW);
+      y += 60;
+      const int16_t rowH = 62;
+      int16_t bottom = Ui::H - Ui::NAV_BAR_H - 52;
+      int perPage = (bottom - y) / rowH;
+      if (perPage < 1) perPage = 1;
+      int pages = s_shelves.empty()
+                      ? 1
+                      : ((int)s_shelves.size() + perPage - 1) / perPage;
+      if (s_listPage >= pages) s_listPage = pages - 1;
+      if (s_listPage < 0) s_listPage = 0;
+      if (s_shelves.empty())
+        Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin,
+                        "No shelves yet. Make one (e.g. School, "
+                        "Scripture, Fun), then assign books from "
+                        "their details page.", 1);
+      for (int r = 0; r < perPage; r++) {
+        int pos = s_listPage * perPage + r;
+        if (pos >= (int)s_shelves.size()) break;
+        int16_t rowY = y + r * rowH;
+        int count = 0;
+        for (const auto &b : s_cachedList)
+          if (b.shelf == s_shelves[pos]) count++;
+        Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, rowH - 8, false);
+        Ui::text(kMargin + 10, rowY + 8, truncStr(s_shelves[pos], 32),
+                 2, true);
+        Ui::text(kMargin + 10, rowY + 34,
+                 String(count) + " books — tap to view", 1);
+        Ui::text(Ui::W - kMargin - 34, rowY + 14, "X", 2, true);
+        addHit(kMargin, rowY, Ui::W - 2 * kMargin - 52, rowH - 8,
+               HIT_SHELF_ITEM, pos);
+        addHit(Ui::W - kMargin - 52, rowY, 52, rowH - 8,
+               HIT_SHELF_DEL, pos);
+      }
+      drawPageNav(Ui::H - Ui::NAV_BAR_H - 46, s_listPage, pages);
+      break;
     }
-    Ui::text(kMargin, Ui::H - Ui::NAV_BAR_H - 22, footer, 1);
-
-    bool full = s_fullRefreshPending;
-    s_fullRefreshPending = false;
-    Ui::refresh(full);
-    return;
+    case RView::Words: drawWords(); break;
+    case RView::WordDetail: drawWordDetail(); break;
   }
-
-  // ---- book list ----
-  Ui::header("Reader");
-  int16_t y = Ui::CONTENT_Y + 52;
-  // Upload your own files: opens the local upload page screen
-  // (src/book_upload.*). Always shown, card or not — that screen
-  // explains the no-SD case.
-  s_uploadBtnY = y;
-  Ui::button(kMargin, y, Ui::W - 2 * kMargin, 52, "Upload books");
-  y += 64;
-  if (s_notice.length() > 0) {
-    int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, s_notice, 1);
-    y += n * (8 * 1 + 4) + 8;
-    s_notice = "";  // shown once
-  }
-  if (!Store::sdAvailable()) {
-    Ui::text(kMargin, y, "No SD card — hosted books only.", 1);
-    y += 24;
-  }
-  if (s_cachedList.empty()) {
-    Ui::text(kMargin, y, "No books yet. Tap Upload books above, add", 1);
-    y += 24;
-    Ui::text(kMargin, y, ".txt / .epub / .pdf files to /books on the TF card,", 1);
-    y += 24;
-    Ui::text(kMargin, y, "or download a hosted book below.", 1);
-    y += 24;
-  }
-  for (int i = 0; i < (int)s_cachedList.size() && i < kMaxListRows; i++) {
-    const ReaderBook &b = s_cachedList[i];
-    int16_t rowY = y + i * kRowH;
-    if (rowY + kRowH > Ui::H - Ui::NAV_BAR_H) break;
-    Ui::rect(kMargin, rowY, Ui::W - 2 * kMargin, kRowH - 8, false);
-    Ui::text(kMargin + 8, rowY + 6, b.title, 2, true);
-    String sub = b.isEpub ? "EPUB" : (b.isPdf ? "PDF" : "TXT");
-    if (b.onCard) {
-      sub += "  •  " + String(b.progressPct) + "% read";
-    } else {
-      sub += "  •  hosted — not on card";
-    }
-    Ui::text(kMargin + 8, rowY + 30, sub, 1);
-    RowHit hit;
-    hit.x = kMargin;
-    hit.y = rowY;
-    hit.w = Ui::W - 2 * kMargin;
-    hit.h = kRowH - 8;
-    hit.index = i;
-    if (!b.onCard) {
-      hit.hasDownload = true;
-      hit.dlX = Ui::W - kMargin - 128;
-      hit.dlY = rowY + 6;
-      hit.dlW = 120;
-      hit.dlH = 36;
-      Ui::button(hit.dlX, hit.dlY, hit.dlW, hit.dlH, "Download");
-    }
-    s_rowHits.push_back(hit);
-  }
-  Ui::footerHint("Tap a book to open it, or Upload books to add your own");
-  Ui::refresh(false);
+  bool full = s_fullRefreshPending;
+  s_fullRefreshPending = false;
+  Ui::refresh(full);
 }
 
-int readerTap(int16_t x, int16_t y, const Settings &settings) {
-  if (s_open) {
-    if (s_scrollMode) {
-      // Top half = up 2 lines, bottom half = down 2 lines.
-      if (y < Ui::H / 2) {
-        s_lineOffset -= 2;
-      } else {
-        s_lineOffset += 2;
-      }
-      clampOffset();
+int readerTap(int16_t x, int16_t y, Settings &settings) {
+  s_settings = settings;
+  const Hit *hit = findHit(x, y);
+  if (hit && s_view != RView::Reading && s_view != RView::HighlightPick) {
+    Hit copy = *hit;
+    return handleHit(copy, settings);
+  }
+  if (hit && s_view == RView::HighlightPick && hit->id == HIT_BACK_ROW) {
+    Hit copy = *hit;
+    return handleHit(copy, settings);
+  }
+
+  if (s_view == RView::HighlightPick && s_open) {
+    int lineIdx = s_lineOffset +
+                  (y - s_readingTextY) / (s_readingLineH > 0
+                                               ? s_readingLineH : 20);
+    if (lineIdx < s_lineOffset) lineIdx = s_lineOffset;
+    if (lineIdx >= (int)s_lines.size())
+      lineIdx = (int)s_lines.size() - 1;
+    int off = lineIdx >= 0 && lineIdx < (int)s_lineCharOffsets.size()
+                  ? s_lineCharOffsets[lineIdx] : currentCharOffset();
+    int paraStart = off;
+    s_pendingHighlight = paragraphAt(off, paraStart);
+    s_pendingHighlightOffset = paraStart;
+    s_kbPurpose = 1;
+    s_kbTitle = "Add a note (optional)";
+    s_kbText = "";
+    goView(RView::Keyboard);
+    return 1;
+  }
+
+  if (s_view == RView::Reading && s_open) {
+    // Menu label / middle third opens the book menu.
+    bool menuZone = (x >= Ui::W / 3 && x <= 2 * Ui::W / 3) ||
+                    (y < Ui::CONTENT_Y + 44 && x > Ui::W - 140);
+    if (menuZone) {
+      flushReadingStats();
+      saveProgress();
+      s_view = RView::Menu;
       return 1;
     }
-    // Page mode: left third = back, right third = next.
+    if (s_scrollMode) {
+      if (y < Ui::H / 3) s_lineOffset -= 2;
+      else if (y > 2 * Ui::H / 3) s_lineOffset += 2;
+      else {
+        flushReadingStats();
+        s_view = RView::Menu;
+        return 1;
+      }
+      clampOffset();
+      notePageTurn();
+      return 1;
+    }
     if (x < Ui::W / 3) {
       int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-      if (page <= 0) return 1;  // already on first page
-      s_lineOffset = (page - 1) * s_linesPerPage;
-      clampOffset();
-      s_turns++;
-      if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
+      if (page > 0) {
+        s_lineOffset = (page - 1) * s_linesPerPage;
+        clampOffset();
+        notePageTurn();
+      }
       return 1;
     }
     if (x > 2 * Ui::W / 3) {
       int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
       int next = (page + 1) * s_linesPerPage;
-      if (next >= (int)s_lines.size() && s_lineOffset >= maxLineOffset()) return 1;
-      s_lineOffset = next;
-      clampOffset();
-      s_turns++;
-      if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
-      return 1;
-    }
-    return 0;  // middle third: unhandled
-  }
-
-  // Book list: Upload books button first (caller opens the upload
-  // screen), then Download buttons, then the rows themselves.
-  if (s_uploadBtnY >= 0 && x >= kMargin && x < Ui::W - kMargin &&
-      y >= s_uploadBtnY && y < s_uploadBtnY + 52) {
-    return 2;
-  }
-  for (const auto &hit : s_rowHits) {
-    if (hit.hasDownload && x >= hit.dlX && x < hit.dlX + hit.dlW && y >= hit.dlY &&
-        y < hit.dlY + hit.dlH) {
-      const ReaderBook &b = s_cachedList[hit.index];
-      BookInfo info;
-      info.title = b.title;
-      info.file = b.filename;
-      info.url = "";
-      for (const auto &h : s_cachedHosted) {
-        if (baseName(h.file) == b.filename) {
-          info = h;
-          break;
-        }
-      }
-      if (info.url.length() == 0) {
-        Ui::toast("No download URL for this book");
-        return 1;
-      }
-      if (downloadBook(info)) {
-        Ui::toast("Downloaded " + b.title);
-        readerListBooks(s_cachedHosted);  // refresh: now on card
-      } else {
-        Ui::toast("Download failed");
+      if (!(next >= (int)s_lines.size() &&
+            s_lineOffset >= maxLineOffset())) {
+        s_lineOffset = next;
+        clampOffset();
+        notePageTurn();
       }
       return 1;
     }
-    if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
-      const ReaderBook &b = s_cachedList[hit.index];
-      if (!b.onCard) return 1;  // hosted row: use its Download button
-      readerOpenBook(b, settings);
-      return 1;
-    }
+    return 1;
   }
   return 0;
 }
@@ -1287,38 +3087,44 @@ int readerTap(int16_t x, int16_t y, const Settings &settings) {
 bool readerSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2,
                  const Settings &settings) {
   (void)settings;
-  if (!s_open) return false;
   int16_t dx = x2 - x1;
   int16_t dy = y2 - y1;
-  if (s_scrollMode) {
-    if (dy < -kSwipeMinPx) {
-      s_lineOffset += 2;  // swipe up = forward 2 lines
-    } else if (dy > kSwipeMinPx) {
-      s_lineOffset -= 2;  // swipe down = back 2 lines
-    } else {
-      return false;
+  if (s_view != RView::Reading) {
+    // Vertical swipe pages library / sub-lists.
+    if (dy < -kSwipeMinPx) { s_listPage++; return true; }
+    if (dy > kSwipeMinPx) {
+      if (s_listPage > 0) s_listPage--;
+      return true;
     }
+    return false;
+  }
+  if (!s_open) return false;
+  if (s_scrollMode) {
+    if (dy < -kSwipeMinPx) s_lineOffset += 2;
+    else if (dy > kSwipeMinPx) s_lineOffset -= 2;
+    else return false;
     clampOffset();
+    notePageTurn();
     return true;
   }
-  // Page mode: horizontal swipe, or vertical swipe as page turn.
   if (dx < -kSwipeMinPx || dy < -kSwipeMinPx) {
     int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
     int next = (page + 1) * s_linesPerPage;
-    if (next >= (int)s_lines.size() && s_lineOffset >= maxLineOffset()) return true;
-    s_lineOffset = next;
-    clampOffset();
-    s_turns++;
-    if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
+    if (!(next >= (int)s_lines.size() &&
+          s_lineOffset >= maxLineOffset())) {
+      s_lineOffset = next;
+      clampOffset();
+      notePageTurn();
+    }
     return true;
   }
   if (dx > kSwipeMinPx || dy > kSwipeMinPx) {
     int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-    if (page <= 0) return true;
-    s_lineOffset = (page - 1) * s_linesPerPage;
-    clampOffset();
-    s_turns++;
-    if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
+    if (page > 0) {
+      s_lineOffset = (page - 1) * s_linesPerPage;
+      clampOffset();
+      notePageTurn();
+    }
     return true;
   }
   return false;
@@ -1327,16 +3133,14 @@ bool readerSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2,
 void readerSetFontSize(uint8_t size) {
   if (size < 1) size = 1;
   if (size > 3) size = 3;
-  if (!s_open) {
-    s_fontSize = size;
-    return;
-  }
-  int pct = readerPagePct();
   s_fontSize = size;
+  s_settings.fontSize = size;
+  if (!s_open) return;
+  int off = currentCharOffset();
   repaginate();
-  s_lineOffset = (pct * (int)s_lines.size()) / 100;
-  clampOffset();
+  jumpToCharOffset(off);
 }
+
 
 bool downloadBook(const BookInfo &book) {
   if (WiFi.status() != WL_CONNECTED) {

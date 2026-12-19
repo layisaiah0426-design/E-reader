@@ -24,6 +24,15 @@ struct Settings {
   String ambientDeck = "";       // ambient desk mode deck; "" = all decks
   uint8_t calendarDefaultView = 0;  // 0 = Day, 1 = Week, 2 = Month
   bool timerFlashOnDone = true;
+  uint8_t readerLineSpacing = 1; // 0 tight, 1 normal, 2 wide
+  uint8_t readerMargin = 1;      // 0 narrow, 1 normal, 2 wide
+  bool readerJustify = false;
+  uint8_t readerTheme = 0;       // 0 white, 1 light grey, 2 dark inverted
+  uint8_t readerPageAnim = 0;    // 0 none, 1 flash
+  uint8_t readingGoalMin = 20;   // minutes/day goal
+  bool libraryCoverView = false; // false list, true cover grid
+  uint8_t librarySort = 0;       // 0 title, 1 recently opened, 2 recently added
+  uint8_t libraryFilter = 0;     // 0 all, 1 reading, 2 finished, 3 want to read
 };
 
 // ---------------------------------------------------------------- weather

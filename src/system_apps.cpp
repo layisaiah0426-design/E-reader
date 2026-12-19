@@ -65,6 +65,37 @@ String flashcardModeLabel(uint8_t m) {
   return m == 1 ? "In Order" : "Shuffle";
 }
 
+String lineSpacingLabel(uint8_t v) {
+  if (v == 0) return "Tight";
+  if (v >= 2) return "Wide";
+  return "Normal";
+}
+
+String marginLabel(uint8_t v) {
+  if (v == 0) return "Narrow";
+  if (v >= 2) return "Wide";
+  return "Normal";
+}
+
+String readerThemeLabel(uint8_t v) {
+  if (v == 1) return "Grey";
+  if (v >= 2) return "Dark";
+  return "White";
+}
+
+String librarySortLabel(uint8_t v) {
+  if (v == 1) return "Recent opened";
+  if (v >= 2) return "Recent added";
+  return "Title";
+}
+
+String libraryFilterLabel(uint8_t v) {
+  if (v == 1) return "Reading";
+  if (v == 2) return "Finished";
+  if (v >= 3) return "Want to Read";
+  return "All";
+}
+
 // ---------------------------------------------------------------- settings rows
 // One row id per setting; shared by the full Settings app, the
 // per-app hooks and (for backlight) Control Center.
@@ -82,9 +113,22 @@ enum SettingRow : uint8_t {
   ROW_AMBIENT_DECK,
   ROW_CALENDAR_VIEW,
   ROW_TIMER_FLASH,
+  ROW_READER_LINE_SPACING,
+  ROW_READER_MARGIN,
+  ROW_READER_JUSTIFY,
+  ROW_READER_THEME,
+  ROW_READER_PAGE_ANIM,
+  ROW_READING_GOAL,
+  ROW_LIBRARY_VIEW,
+  ROW_LIBRARY_SORT,
+  ROW_LIBRARY_FILTER,
   ROW_UPLOAD_BOOKS,  // action row (not a setting): opens book upload
   ROW_COUNT
 };
+
+// Largest per-app row list (Reader, below). Sizes the row-id
+// buffer in perAppSettingsDraw and the g_perAppRows hit list.
+static const uint8_t MAX_PER_APP_ROWS = 12;
 
 String settingRowLabel(uint8_t row) {
   switch (row) {
@@ -100,6 +144,15 @@ String settingRowLabel(uint8_t row) {
     case ROW_AMBIENT_DECK: return "Ambient deck";
     case ROW_CALENDAR_VIEW: return "Calendar view";
     case ROW_TIMER_FLASH: return "Flash when timer done";
+    case ROW_READER_LINE_SPACING: return "Line spacing";
+    case ROW_READER_MARGIN: return "Margins";
+    case ROW_READER_JUSTIFY: return "Justify text";
+    case ROW_READER_THEME: return "Reader theme";
+    case ROW_READER_PAGE_ANIM: return "Page turn";
+    case ROW_READING_GOAL: return "Reading goal";
+    case ROW_LIBRARY_VIEW: return "Library view";
+    case ROW_LIBRARY_SORT: return "Library sort";
+    case ROW_LIBRARY_FILTER: return "Library filter";
     case ROW_UPLOAD_BOOKS: return "Upload books";
     default: return "";
   }
@@ -120,6 +173,15 @@ String settingRowValue(uint8_t row, const Settings &s) {
       return s.ambientDeck.length() == 0 ? "All decks" : s.ambientDeck;
     case ROW_CALENDAR_VIEW: return calendarViewLabel(s.calendarDefaultView);
     case ROW_TIMER_FLASH: return onOff(s.timerFlashOnDone);
+    case ROW_READER_LINE_SPACING: return lineSpacingLabel(s.readerLineSpacing);
+    case ROW_READER_MARGIN: return marginLabel(s.readerMargin);
+    case ROW_READER_JUSTIFY: return onOff(s.readerJustify);
+    case ROW_READER_THEME: return readerThemeLabel(s.readerTheme);
+    case ROW_READER_PAGE_ANIM: return s.readerPageAnim ? "Flash" : "None";
+    case ROW_READING_GOAL: return String(s.readingGoalMin) + " min";
+    case ROW_LIBRARY_VIEW: return s.libraryCoverView ? "Covers" : "List";
+    case ROW_LIBRARY_SORT: return librarySortLabel(s.librarySort);
+    case ROW_LIBRARY_FILTER: return libraryFilterLabel(s.libraryFilter);
     case ROW_UPLOAD_BOOKS: return "Open >";
     default: return "";
   }
@@ -174,6 +236,42 @@ bool applySettingRow(uint8_t row, Settings &s) {
     case ROW_TIMER_FLASH:
       s.timerFlashOnDone = !s.timerFlashOnDone;
       return true;
+    case ROW_READER_LINE_SPACING:
+      s.readerLineSpacing = (uint8_t)((s.readerLineSpacing + 1) % 3);
+      return true;
+    case ROW_READER_MARGIN:
+      s.readerMargin = (uint8_t)((s.readerMargin + 1) % 3);
+      return true;
+    case ROW_READER_JUSTIFY:
+      s.readerJustify = !s.readerJustify;
+      return true;
+    case ROW_READER_THEME:
+      s.readerTheme = (uint8_t)((s.readerTheme + 1) % 3);
+      return true;
+    case ROW_READER_PAGE_ANIM:
+      s.readerPageAnim = (uint8_t)((s.readerPageAnim + 1) % 2);
+      return true;
+    case ROW_READING_GOAL:
+      // Cycle 5 -> 10 -> 20 -> 30 -> 45 -> 60 -> 5 minutes/day.
+      switch (s.readingGoalMin) {
+        case 5: s.readingGoalMin = 10; break;
+        case 10: s.readingGoalMin = 20; break;
+        case 20: s.readingGoalMin = 30; break;
+        case 30: s.readingGoalMin = 45; break;
+        case 45: s.readingGoalMin = 60; break;
+        case 60: s.readingGoalMin = 5; break;
+        default: s.readingGoalMin = 20; break;
+      }
+      return true;
+    case ROW_LIBRARY_VIEW:
+      s.libraryCoverView = !s.libraryCoverView;
+      return true;
+    case ROW_LIBRARY_SORT:
+      s.librarySort = (uint8_t)((s.librarySort + 1) % 3);
+      return true;
+    case ROW_LIBRARY_FILTER:
+      s.libraryFilter = (uint8_t)((s.libraryFilter + 1) % 4);
+      return true;
     case ROW_UPLOAD_BOOKS:
       return false;  // action row: settingsTap reports it as 2
     default:
@@ -203,6 +301,15 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
   if (appName.equalsIgnoreCase("Reader")) {
     add(ROW_FONT_SIZE);
     add(ROW_READER_MODE);
+    add(ROW_READER_LINE_SPACING);
+    add(ROW_READER_MARGIN);
+    add(ROW_READER_JUSTIFY);
+    add(ROW_READER_THEME);
+    add(ROW_READER_PAGE_ANIM);
+    add(ROW_READING_GOAL);
+    add(ROW_LIBRARY_VIEW);
+    add(ROW_LIBRARY_SORT);
+    add(ROW_LIBRARY_FILTER);
     add(ROW_UPLOAD_BOOKS);
   } else if (appName.equalsIgnoreCase("Timer")) {
     add(ROW_TIMER_FLASH);
@@ -275,7 +382,7 @@ void buildKeyboard() {
 static RowRect g_settingsRows[ROW_COUNT];
 static uint8_t g_settingsRowCount = 0;
 
-static RowRect g_perAppRows[4];
+static RowRect g_perAppRows[MAX_PER_APP_ROWS];
 static uint8_t g_perAppRowCount = 0;
 
 // ---------------------------------------------------------------- control center hit list
@@ -523,10 +630,26 @@ void settingsDraw(Settings &s, const String &timeStr,
   statusBar(timeStr, batteryPct, wifiConnected);
   header("Settings");
 
+  // General Settings fit: the nine Reader appearance/library
+  // rows are intentionally skipped here -- they live in per-app
+  // Reader settings (font size, reader mode and Upload books
+  // stay below). All ROW_COUNT (22) rows at 54px from y=92 would
+  // end at 1280, past the footer (~894) and nav bar (916); these
+  // 13 rows end at 794, clear of the footer, at full tap height.
+  // g_settingsRows is still sized [ROW_COUNT], so the guard
+  // below stays correct however many rows are listed here.
+  static const uint8_t generalRows[] = {
+      ROW_FONT_SIZE,   ROW_READER_MODE, ROW_BACKLIGHT_ON,
+      ROW_BACKLIGHT_BRIGHTNESS, ROW_BATTERY_WARN, ROW_MORNING_FETCH,
+      ROW_NEWS_SUMMARY, ROW_FLASHCARD_MODE, ROW_FLASHCARD_GOAL,
+      ROW_AMBIENT_DECK, ROW_CALENDAR_VIEW, ROW_TIMER_FLASH,
+      ROW_UPLOAD_BOOKS,
+  };
   int16_t y = CONTENT_Y + 56;
   const int16_t rowH = 54;
   g_settingsRowCount = 0;
-  for (uint8_t r = 0; r < ROW_COUNT; r++) {
+  for (uint8_t i = 0; i < sizeof(generalRows) / sizeof(generalRows[0]); i++) {
+    uint8_t r = generalRows[i];
     drawSettingRow(12, y, W - 24, r, s);
     if (g_settingsRowCount < ROW_COUNT)
       g_settingsRows[g_settingsRowCount++] = {12, y, W - 24, rowH, r};
@@ -557,8 +680,8 @@ void perAppSettingsDraw(const String &appName, Settings &s) {
   // Draws only the rows relevant to one app, starting below the
   // status bar. Callers that embed this in their own screen draw
   // their own header/status bar first; this adds a section title.
-  uint8_t rows[4];
-  uint8_t n = perAppRows(appName, rows, 4);
+  uint8_t rows[MAX_PER_APP_ROWS];
+  uint8_t n = perAppRows(appName, rows, MAX_PER_APP_ROWS);
   text(12, CONTENT_Y + 8, appName + " Settings", 3, true);
   hline(12, CONTENT_Y + 44, W - 24);
   g_perAppRowCount = 0;
@@ -566,11 +689,13 @@ void perAppSettingsDraw(const String &appName, Settings &s) {
     text(12, CONTENT_Y + 64, "No settings for this app.", 2);
     return;
   }
-  int16_t y = CONTENT_Y + 56;
+  int16_t y = CONTENT_Y + 56;  // 92 on the 540x960 panel
+  // 12 Reader rows at 54px end at 92 + 648 = 740, well above
+  // the nav bar at 916, so no smaller row height is needed.
   const int16_t rowH = 54;
   for (uint8_t i = 0; i < n; i++) {
     drawSettingRow(12, y, W - 24, rows[i], s);
-    if (g_perAppRowCount < 4)
+    if (g_perAppRowCount < MAX_PER_APP_ROWS)
       g_perAppRows[g_perAppRowCount++] = {12, y, W - 24, rowH, rows[i]};
     y += rowH;
   }

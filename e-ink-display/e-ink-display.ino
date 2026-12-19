@@ -2,19 +2,23 @@
  * e-ink-display.ino — firmware for Isaiah's e-ink device
  * LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 4.7" ED047TC1 540x960
  *
- * App screens live in src/*.cpp and draw through Ui:: (see src/ui.h).
- * The GxEPD2 display object is intentionally NOT wired yet — the Lite
- * pinmap must be confirmed on first bring-up (see README.md). Until
- * then Ui:: logs every draw to Serial, so the app logic (state, taps,
- * saves, fetches) is fully exercised without a guessed pinout.
+ * App screens live in src/*.cpp and draw through Ui:: (see src/ui.h)
+ * into a portrait framebuffer; src/hw.* owns the board (epdiy
+ * parallel display driver, GT911 touch, PCA9535 button, BQ27220
+ * battery, SD, backlight). The Lite shares the Pro schematic —
+ * see src/hw.h for sources. Hold BOOT at power-on for the display
+ * test pattern.
  *
  * Locked design (Dec 8, 2026) — see docs/DESIGN.md:
- *  - Arduino framework, LilyGo-EPD47 / GxEPD2 style
+ *  - Arduino framework, epdiy display driver (parallel panel)
  *  - Data: hosted JSON page, morning fetch + tap Refresh (checkbox picker)
  *  - WiFi: hotspot setup on phone, remembers Las Vegas + Rexburg
  *  - Power: off to Isaiah+Shelby photo + time/date, NO auto timeout
- *  - Home circle (capacitive): Home. io21: warm backlight on/off.
- *  - Reader: tap right/left, swipe, Settings font size, endless Scroll mode
+ *  - Home circle (capacitive): Home. function button: warm backlight on/off.
+ *  - Reader: Apple-Books-style library (continue reading, covers/list,
+ *    sort/filter/shelves/status, reading goal + streak), tap middle
+ *    for book menu (contents, bookmarks, highlights+notes, search,
+ *    dictionary/saved words, Appearance Aa), page + Scroll modes
  *  - Timer: general, presets 5/15/25/45 + custom, flash 1s + "Timer Done"
  *  - Spotify: Now Playing + queue only, via hosted relay (server TODO)
  *  - Games: 9 games, save progress when leaving
@@ -33,11 +37,10 @@
  */
 
 #include <Arduino.h>
-#include <GxEPD2_BW.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
 
-#include "../src/button.h"
+#include "../src/hw.h"
 
 #include "../src/config.h"
 #include "../src/data.h"
@@ -58,23 +61,11 @@
 
 using namespace eink;
 
-// ---------------------------------------------------------------- display
-// GxEPD2 display driver for the ED047TC1 panel. The exact driver class
-// and pin wiring come from the LilyGo-EPD47 library / Lite pinmap —
-// check the Lite wiki before flashing; the constructor below follows
-// the LilyGo-EPD47 examples for the T5-4.7-S3 series.
-// TODO: verify the driver class / pins against the Lite pinmap on first
-// bring-up; the basic T5 board's wiring is not assumed here.
-// GxEPD2_BW<GxEPD2_470_GDEY047T81, GxEPD2_470_GDEY047T81::HEIGHT> display(
-//     GxEPD2_470_GDEY047T81(/*CS=*/5, /*DC=*/17, /*RST=*/16, /*BUSY=*/4));
-//
-// The display object is intentionally left to the first bring-up step
-// so a wrong pin guess is not baked in. All drawing goes through
-// Ui:: — wire `display` up in setupDisplay() once the Lite pinmap is
-// confirmed, then swap the Ui:: bodies from Serial logging to display.*.
+// Display: ED047TC1 parallel panel via epdiy in src/hw.cpp
+// (EINK_USE_EPDIY=1 in the esp32-s3-lite env). No GxEPD2: that is
+// an SPI driver and cannot drive this panel.
 
 WiFiMulti wifiMulti;
-SimpleButton backlightButton(PIN_BUTTON_IO21);
 
 // ---------------------------------------------------------------- state
 enum class Screen {
@@ -114,8 +105,8 @@ static bool hasData = false;
 static eink::WeatherData weather;
 static eink::Settings settings;
 
-// Clock: TODO — read from the PCF8563 RTC (synced by WiFi) on bring-up.
-// Until then the time/date come from the hosted JSON's generated_at.
+// Clock: PCF8563 RTC when it has a valid time, else the hosted
+// JSON's generated_at.
 static String currentTimeStr = "12:45 PM";
 static String todayKey = "2026-12-08";
 
@@ -128,7 +119,7 @@ static uint32_t timerCustomMin = 10;
 // Backlight
 static bool backlightOn = false;
 
-// Battery (read from BQ27220 fuel gauge in real code — stub value here)
+// Battery: BQ27220 fuel gauge, polled in loop().
 static uint8_t batteryPercent = 100;
 static bool batteryWarned = false;
 
@@ -154,6 +145,8 @@ static const TileDef HOME_TILES[13] = {
 
 // ---------------------------------------------------------------- forward decls
 void setupDisplay();
+void applyBacklight();
+void pollHardware();
 void drawHome();
 void drawTimer();
 void drawGamesPicker();
@@ -184,18 +177,39 @@ void setup() {
   delay(500);
   Serial.println("\nE-ink Display — LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 540x960");
 
+  Hw::begin();  // I2C, GT911, button, battery, epdiy display
+  Ui::begin();
   Store::begin();
   settings = Store::loadSettings();
   backlightOn = settings.backlightOn;
+  applyBacklight();
+
+  int batt = Hw::batteryPercent();
+  if (batt >= 0) batteryPercent = (uint8_t)batt;
+  String rtcTime, rtcDate;
+  if (Hw::readRtc(rtcTime, rtcDate)) {
+    currentTimeStr = rtcTime;
+    todayKey = rtcDate;
+    Serial.println("RTC time: " + rtcDate + " " + rtcTime);
+  }
 
   setupDisplay();
 
-  // Backlight button: io21, tap = warm backlight on/off.
-  backlightButton.begin();
-  backlightButton.setTapHandler([]() { toggleBacklight(); });
-  // TODO: wire the capacitive Home circle via the GT911 touch code
-  // (home_button_pressed() / touchpad btn_state in the LilyGo BSP).
-  // TODO: wire GT911 touch -> onTouch() / onSwipe().
+  // Hold BOOT at power-on: display/touch test pattern, then Home.
+  pinMode(PIN_BUTTON_BOOT, INPUT_PULLUP);
+  if (digitalRead(PIN_BUTTON_BOOT) == LOW) {
+    Serial.println("BOOT held: test pattern for 15s, tap around");
+    Ui::drawTestPattern();
+    uint32_t until = millis() + 15000;
+    while (millis() < until) {
+      Hw::TouchEvent ev = Hw::pollTouch();
+      if (ev.type != Hw::TouchEvent::NONE) {
+        Serial.printf("test touch type=%d ui=(%d,%d)\n", (int)ev.type,
+                      ev.x, ev.y);
+      }
+      delay(10);
+    }
+  }
 
   contentInit(todayKey);
   calendarInit(todayKey);
@@ -214,7 +228,7 @@ void setup() {
 }
 
 void loop() {
-  backlightButton.loop();
+  pollHardware();
 
   if (setupMode) {
     wifiSetupLoop();
@@ -223,9 +237,8 @@ void loop() {
     return;
   }
 
-  // TODO: poll GT911 touch here and call onTouch() / onSwipe().
-  // TODO: poll power button -> sleepToPhoto().
-  // TODO: RTC wake for the morning fetch (PCF8563).
+  // Power button / deep sleep: not wired yet (see README Status).
+  // No auto timeout: the last page stays up.
 
   static uint32_t lastSpotifyTickMs = 0;
   if (millis() - lastSpotifyTickMs >= 1000) {
@@ -249,12 +262,43 @@ void loop() {
 
 // ---------------------------------------------------------------- display
 void setupDisplay() {
-  // TODO: init the real display object (see the commented constructor
-  // at the top of this file) once the Lite pinmap is confirmed, e.g.:
-  //   display.init(115200, true, 2, false);
-  //   display.setRotation(0);  // portrait 540x960
-  //   display.setTextColor(GxEPD_BLACK);
-  Serial.println("setupDisplay: TODO — wire display object to Lite pinmap");
+  // Display driver init lives in Hw::begin(). First frame is a full
+  // refresh so the panel starts from a known state.
+  Ui::clear();
+  Ui::textCentered(0, Ui::H / 2 - 20, Ui::W, "E-ink Display", 3, true);
+  Ui::textCentered(0, Ui::H / 2 + 20, Ui::W, "starting...", 2);
+  Ui::refresh(true);
+}
+
+void applyBacklight() {
+  Hw::setBacklight(backlightOn, settings.backlightBrightness);
+}
+
+// Touch (GT911), function button (backlight), battery + clock poll.
+void pollHardware() {
+  if (Hw::pollUserButtonTap()) toggleBacklight();
+
+  Hw::TouchEvent ev = Hw::pollTouch();
+  if (ev.type == Hw::TouchEvent::HOME) {
+    if (currentScreen == Screen::SLEEP_PHOTO) goHome();
+    else goHome();
+  } else if (ev.type == Hw::TouchEvent::TAP) {
+    onTouch(ev.x, ev.y);
+  } else if (ev.type == Hw::TouchEvent::SWIPE) {
+    onSwipe(ev.x, ev.y, ev.x2, ev.y2);
+  }
+
+  static uint32_t lastBattMs = 0;
+  if (millis() - lastBattMs >= 30000) {
+    lastBattMs = millis();
+    int batt = Hw::batteryPercent();
+    if (batt >= 0) batteryPercent = (uint8_t)batt;
+    String rtcTime, rtcDate;
+    if (Hw::readRtc(rtcTime, rtcDate)) {
+      currentTimeStr = rtcTime;
+      todayKey = rtcDate;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- screens
@@ -467,6 +511,8 @@ void drawScreen(Screen s) {
       // Re-scan /books on every entry to the list, so books added
       // via Upload books (or copied to the card) appear with no
       // reboot. An open book keeps its place.
+      readerSyncSettings(settings);
+      readerSetTodayKey(todayKey);
       if (!readerIsOpen()) readerListBooks(hosted.books);
       readerDraw(currentTimeStr, batteryPercent, wifi);
       break;
@@ -532,9 +578,7 @@ void toggleBacklight() {
   backlightOn = !backlightOn;
   settings.backlightOn = backlightOn;
   Store::saveSettings(settings);
-  // TODO: analogWrite / LEDC on PIN_BACKLIGHT_EN, warm front light.
-  Serial.print("backlight ");
-  Serial.println(backlightOn ? "on" : "off");
+  applyBacklight();
 }
 
 // ---------------------------------------------------------------- WiFi
@@ -595,8 +639,8 @@ void refreshSelected(const std::vector<String> &sections) {
 
 // ---------------------------------------------------------------- touch
 void onTouch(int16_t x, int16_t y) {
-  // Capacitive Home circle: tap it = Home (any screen).
-  // TODO: check home_button_pressed() first, then handle the tap.
+  // Capacitive Home circle is handled in pollHardware() (GT911
+  // point below the panel -> goHome()).
 
   if (currentScreen == Screen::SLEEP_PHOTO) {
     goHome();  // tap to wake from the photo
@@ -610,7 +654,7 @@ void onTouch(int16_t x, int16_t y) {
       if (currentScreen == Screen::GAME) { saveActiveGame(); drawScreen(Screen::GAMES_PICKER); return; }
       if (currentScreen == Screen::BOOK_UPLOAD) { closeBookUploadToReader(); return; }
       if (currentScreen == Screen::AMBIENT) { ambientReset(); drawScreen(Screen::FLASHCARDS); return; }
-      if (currentScreen == Screen::READER && readerIsOpen()) { readerCloseBook(); readerDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED); return; }
+      if (currentScreen == Screen::READER && readerBack()) { drawScreen(Screen::READER); return; }
       goHome();
     } else if (x < 2 * Ui::W / 3) {
       goHome();
@@ -746,6 +790,8 @@ void onTouch(int16_t x, int16_t y) {
         openBookUpload();  // Upload books row
       } else if (action == 1) {
         settings = Store::loadSettings();
+        backlightOn = settings.backlightOn;
+        applyBacklight();
         drawScreen(Screen::SETTINGS);
       }
       break;
@@ -781,6 +827,8 @@ void onTouch(int16_t x, int16_t y) {
       bool refreshPressed = false, wifiTogglePressed = false;
       if (controlCenterTap(x, y, settings, refreshPressed, wifiTogglePressed)) {
         settings = Store::loadSettings();
+        backlightOn = settings.backlightOn;
+        applyBacklight();
         if (refreshPressed) drawScreen(Screen::UPDATE_PICKER);
         else if (wifiTogglePressed) {
           if (WiFi.status() == WL_CONNECTED) WiFi.disconnect();
@@ -832,7 +880,7 @@ void checkTimerDone() {
 
 // ---------------------------------------------------------------- battery
 void warnBatteryIfLow() {
-  // TODO: read real % from the BQ27220 fuel gauge.
+  // batteryPercent is polled from the BQ27220 in pollHardware().
   if (batteryPercent <= settings.batteryWarnPercent && !batteryWarned) {
     batteryWarned = true;
     Serial.println("Battery low (20%) — charge soon");

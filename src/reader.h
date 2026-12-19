@@ -1,44 +1,71 @@
 #pragma once
 //
-// reader.h — Reader: EPUB/TXT/PDF books from the TF card, book download
-// over WiFi to SD, page + scroll modes.
+// reader.h — Reader: Apple-Books-style library + reading for
+// EPUB/TXT/PDF books on the TF card.
 //
-// Layout (locked): status bar on top, chapter/book title under it,
-// reading text in the content area, "page % + time left" at the bottom
-// of every reading page. Full refresh every 4th page turn
-// (FULL_REFRESH_EVERY_N_TURNS in config.h).
+// Library (book list screen):
+//   * Continue Reading card (most recent book, progress bar,
+//     % + estimated minutes left), reading-goal header (minutes
+//     today vs goal, pages today, streak days)
+//   * List view or cover-grid view (grayscale cover placeholder
+//     with title initials — embedded EPUB cover *metadata* is
+//     detected, but cover images are not decoded; the panel is
+//     grayscale and there is no image decoder wired yet)
+//   * Sort by title / recently opened / recently added; filter
+//     All / Reading / Finished / Want to Read; shelves (named,
+//     user-created collections, assign from book details)
+//   * Per-book reading status, auto-Finished at the end, manual
+//     toggle in book details. Tap a book to open, tap its ">"
+//     (or cover "i") for details / status / shelf.
+//   * Upload books (QR local upload page, see book_upload.h),
+//     Saved words list.
 //
-// ---------------------------------------------------------------- EPUB
-//   * The ZIP central directory is parsed and container.xml / OPF
-//     manifest / spine are honoured, so multi-chapter books open in
-//     the right order with chapter titles.
-//   * STORED (method 0) and DEFLATED (method 8) ZIP entries both open:
-//     deflated entries stream through the inflater in src/inflate.*
-//     (bounded ~40 KB of buffers + window; output is appended to the
-//     book text in 4 KB chunks). Entries over 16 MB decompressed are
-//     refused. Any other ZIP compression method makes
-//     readerOpenBook() return false and the screen shows:
-//       "This EPUB uses compression this build cannot open — convert to TXT"
-//   * Chapter XHTML is stripped to plain text (no images/CSS/fonts).
-//     The whole book's text is held in RAM once open, as with TXT.
-// ---------------------------------------------------------------------------
+// Reading page:
+//   * Tap right/left or swipe to turn (page mode), tap/swipe for
+//     endless Scroll mode. Tap the MIDDLE of the page for the
+//     book menu (Apple Books style): Contents, Bookmarks,
+//     Highlights & Notes, Search, Look up word, Appearance (Aa),
+//     Book details, Library.
+//   * Contents: EPUB NCX/nav table of contents when present,
+//     else chapter titles, else detected headings (Chapter N,
+//     ALL-CAPS, markdown), else evenly spaced sections.
+//   * Bookmarks: multiple per book, page/% + snippet, tap to jump.
+//   * Highlights: tap a line to highlight its paragraph, optional
+//     short note on the on-screen keyboard; list per book, tap to
+//     jump, export highlights+bookmarks as .txt to /books.
+//     (Whole-paragraph only — precise text selection is not
+//     practical with e-ink refresh; documented limit.)
+//   * Search in book: on-screen keyboard, match count, results
+//     with context snippets, tap to jump, prev/next match.
+//   * Dictionary: tap a word from the current page (or type one)
+//     for a definition from a small built-in offline wordlist
+//     (original definitions, src/reader_features.cpp); unknown
+//     words can be saved to a Saved words list on the card for
+//     later lookup. No copyrighted dictionary is shipped.
+//   * Appearance (Aa): font size, line spacing, margins,
+//     justification, theme (white / light grey / dark inverted),
+//     page-turn flash on/off, page/scroll mode, reading goal —
+//     persisted in Settings, applied live, also in Reader
+//     per-app settings.
+//   * Footer on every page: page % + time left (+ page x/y).
 //
-// ---------------------------------------------------------------- PDF
-//   * Best-effort text extraction on-device (src/pdf_text.*):
-//     FlateDecode content streams are inflated and Tj/TJ/'/" text
-//     is pulled out, then paginated exactly like TXT/EPUB (same
-//     tap/swipe/scroll/font/%/time-left). Extracted text is cached
-//     in /books/.cache/<name>.txt (validated against the PDF size)
-//     so re-opening is fast.
-//   * Honest limits: scanned/image PDFs extract no text and show
-//     a clear message instead of blank pages; custom-encoded
-//     fonts may extract garbled text; encrypted PDFs are refused
-//     (no decryption / DRM stripping). See pdf_text.h.
-// ---------------------------------------------------------------------------
+// Persistence: library metadata (status/shelf/last-opened/added/
+// progress/est. minutes left), shelves, saved words and daily
+// reading stats in /books/.library.json (NVS fallback);
+// bookmarks/highlights per book in /books/.annotations/<stem>.json
+// (NVS fallback). Progress also keeps the legacy per-book blob.
 //
-// Progress is saved per book with Store::saveGame("reader:<filename>", ...)
-// as JSON {"page":N,"line":N,"chapter":N,"pct":N} and restored on open.
-// Reading speed estimate is 200 wpm (see readerMinutesLeft()).
+// EPUB: ZIP central directory, container/OPF manifest/spine,
+// STORED + DEFLATED entries (src/inflate.*), chapter XHTML stripped
+// to text, dc:title/dc:creator + cover metadata from the OPF,
+// NCX/nav TOC. Other ZIP methods -> clear on-screen message.
+// PDF: best-effort text extraction (src/pdf_text.*), cached in
+// /books/.cache/; scanned/image PDFs and encrypted PDFs show a
+// clear message (no decryption / DRM stripping).
+//
+// NOT possible on this hardware (documented, not faked): a book
+// store, audiobooks (no speaker), colour covers/highlights
+// (grayscale panel), iCloud-style sync.
 //
 // All drawing goes through Ui:: — no display.* / GxEPD2 calls here.
 //
@@ -50,64 +77,69 @@
 
 namespace eink {
 
-// One book, on the card and/or hosted.
+// One book, on the card and/or hosted, with library metadata.
 struct ReaderBook {
-  String title;     // filename without extension, or EPUB <dc:title> if parsed
+  String title;     // EPUB dc:title, else filename / "Title - Author"
+  String author;    // EPUB dc:creator, else parsed from filename, else ""
   String filename;  // basename only, e.g. "pride-and-prejudice.txt"
   bool isEpub = false;
   bool isPdf = false;
   bool onCard = false;  // false = hosted only, needs download
-  int progressPct = 0;  // 0-100, from saved progress (on-card books only)
+  bool hasCoverMeta = false;  // EPUB declares a cover image (not decoded)
+  int progressPct = 0;  // 0-100
+  int estMinutesLeft = -1;  // -1 = unknown until opened once
+  uint8_t status = 0;   // 0 Want to Read, 1 Reading, 2 Finished
+  String shelf;         // "" = no shelf
+  long lastOpened = 0;  // monotonic counter (no RTC epoch needed)
+  long added = 0;       // file mtime if known, else first-seen counter
 };
 
-// Scan BOOKS_DIR ("/books") on the SD card for .txt / .epub / .pdf files and
-// append hosted books from `hostedBooks` that are not yet on the card
-// (onCard=false, with a Download button in the list). Returns the
-// combined list; the same list is what readerDraw() shows and
-// readerTap() hit-tests. Safe to call with no SD card present —
-// returns only the hosted entries then.
+// Scan BOOKS_DIR ("/books") for .txt/.epub/.pdf, merge library
+// metadata + hosted books not yet on the card, apply the saved
+// sort/filter/shelf selection for display. Safe with no SD card.
 std::vector<ReaderBook> readerListBooks(const std::vector<BookInfo> &hostedBooks);
 
-// Load + paginate a book and restore its saved progress. Returns false
-// if the file cannot be opened, if an EPUB uses an unsupported ZIP
-// compression method, or if a PDF is encrypted / has no extractable
-// text (see notes above — a clear message is shown on screen).
-// The book must be on the card (onCard=true); use downloadBook() first
-// for hosted-only books.
+// Load + paginate a book, restore progress, mark Reading (or
+// Finished at the end), record last-opened for Continue Reading.
 bool readerOpenBook(const ReaderBook &book, const Settings &settings);
 
-// Save current page/line offset + chapter for the open book, then close.
+// Save progress + reading stats, then close to the library.
 void readerCloseBook();
 
-// Draw the book list OR the current reading page (with status bar).
+// Sync the Reader's copy of Settings (appearance/library options
+// may have changed in per-app settings while no book was open).
+// Call before readerDraw; readerTap also syncs from its argument.
+void readerSyncSettings(const Settings &settings);
+
+// Tell the Reader today's date key ("YYYY-MM-DD") for reading
+// goals/stats/streak. Call before readerDraw (sketch owns the date).
+void readerSetTodayKey(const String &todayKey);
+
+// Draw whichever Reader sub-screen is active: library, reading
+// page, book menu, contents, bookmarks, highlights, search,
+// keyboard, appearance, book details, shelves, saved words.
 void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected);
 
-// List tap: open a book / start a download / "Upload books" button
-// (top of the list — upload your own .epub/.txt/.pdf, see book_upload.h).
-// Reading tap, page mode:
-//   tap left third = previous page, right third = next page
-//   (middle third is unhandled).
-// Reading tap, scroll mode: tap top half = up 2 lines, bottom half =
-//   down 2 lines.
+// Tap handler for all Reader sub-screens. Settings is non-const:
+// Appearance/library controls update + persist it live.
 // Returns 0 = unhandled, 1 = handled (redraw Reader),
-// 2 = Upload books tapped (caller opens the upload screen; on exit
-// it re-scans via readerListBooks so new books appear, no reboot).
-int readerTap(int16_t x, int16_t y, const Settings &settings);
+// 2 = Upload books tapped (caller opens the upload screen).
+int readerTap(int16_t x, int16_t y, Settings &settings);
 
-// Page mode: swipe left = next page, swipe right = previous page
-// (vertical swipes work the same way). Scroll mode: swipe up/down
-// moves 2 lines in the swipe direction. Swipes under 30 px are ignored.
-// Returns true if the swipe was handled.
+// Bottom-nav Back inside Reader: sub-screen -> menu/reading ->
+// library. Returns true if handled internally (redraw Reader);
+// false when already at the library (caller goes Home).
+bool readerBack();
+
+// Page/scroll swipes as before; in list sub-screens a vertical
+// swipe pages the list. Returns true if handled.
 bool readerSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2, const Settings &settings);
 
-// Change font size (1 small, 2 medium, 3 large) and repaginate the
-// open book, keeping the same reading position (%).
+// Change font size (1 small, 2 medium, 3 large), repaginate,
+// keep reading position.
 void readerSetFontSize(uint8_t size);
 
-// HTTP GET book.url over WiFi and stream it to the SD card at
-// BOOKS_DIR + "/" + book.file, in 4 KB chunks (never loads the whole
-// book into RAM). Shows progress via Ui::progressBar. Returns true
-// only if the full file was written. Requires WiFi connected.
+// HTTP GET book.url over WiFi, stream to SD in 4 KB chunks.
 bool downloadBook(const BookInfo &book);
 
 // Current reading state (empty / 0 when no book is open).

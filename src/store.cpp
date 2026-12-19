@@ -4,6 +4,7 @@
 //
 
 #include "store.h"
+#include "hw.h"
 #include "timeutil.h"
 
 #include <Preferences.h>
@@ -35,10 +36,8 @@ String nvsKey(const String &game) {
 
 bool begin() {
   beginPrefs();
-  // SD is board-defined in the LilyGo library; do not hard-code the
-  // CS pin without checking the Lite pinmap. Try the default SD
-  // begin; if it fails, captures fall back to NVS.
-  sdOk = SD.begin();
+  // Board SPI pins (SCK=14 MISO=21 MOSI=13 CS=12) via Hw.
+  sdOk = Hw::sdBegin();
   Serial.print("Store: SD ");
   Serial.println(sdOk ? "ok" : "not available (captures use NVS)");
   return prefsBegun;
@@ -48,7 +47,7 @@ bool sdAvailable() { return sdOk; }
 
 bool refreshSd() {
   if (sdOk) return true;
-  sdOk = SD.begin();
+  sdOk = Hw::sdBegin();
   Serial.print("Store: SD retry ");
   Serial.println(sdOk ? "ok" : "still not available");
   return sdOk;
@@ -78,6 +77,15 @@ bool saveSettings(const Settings &s) {
   doc["ambientDeck"] = s.ambientDeck;
   doc["calendarDefaultView"] = s.calendarDefaultView;
   doc["timerFlashOnDone"] = s.timerFlashOnDone;
+  doc["readerLineSpacing"] = s.readerLineSpacing;
+  doc["readerMargin"] = s.readerMargin;
+  doc["readerJustify"] = s.readerJustify;
+  doc["readerTheme"] = s.readerTheme;
+  doc["readerPageAnim"] = s.readerPageAnim;
+  doc["readingGoalMin"] = s.readingGoalMin;
+  doc["libraryCoverView"] = s.libraryCoverView;
+  doc["librarySort"] = s.librarySort;
+  doc["libraryFilter"] = s.libraryFilter;
   String out;
   serializeJson(doc, out);
   return saveJson("settings", out);
@@ -101,6 +109,16 @@ Settings loadSettings() {
   s.ambientDeck = doc["ambientDeck"] | "";
   s.calendarDefaultView = doc["calendarDefaultView"] | 0;
   s.timerFlashOnDone = doc["timerFlashOnDone"] | true;
+  // Defaults below also cover old saved JSON without these keys.
+  s.readerLineSpacing = doc["readerLineSpacing"] | 1;
+  s.readerMargin = doc["readerMargin"] | 1;
+  s.readerJustify = doc["readerJustify"] | false;
+  s.readerTheme = doc["readerTheme"] | 0;
+  s.readerPageAnim = doc["readerPageAnim"] | 0;
+  s.readingGoalMin = doc["readingGoalMin"] | 20;
+  s.libraryCoverView = doc["libraryCoverView"] | false;
+  s.librarySort = doc["librarySort"] | 0;
+  s.libraryFilter = doc["libraryFilter"] | 0;
   return s;
 }
 

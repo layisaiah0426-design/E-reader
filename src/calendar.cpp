@@ -250,10 +250,14 @@ static void drawEventBlock(int16_t x, int16_t y, int16_t w, int16_t h,
       }
     }
   }
-  // NOTE: on real hardware the title of a solid-black class block
-  // needs inverted (white) text; Ui::text has no colour parameter yet,
-  // so the stub logs the text and the inversion is a display-layer job.
-  if (h >= 20) {
+  if (ev.type == "class") {
+    // Solid-black block: white text.
+    if (h >= 20) {
+      Ui::textWhite(x + 4, y + 4, truncateToWidth(ev.title, w - 8, 2), 2, true);
+    } else {
+      Ui::textWhite(x + 4, y + 2, truncateToWidth(ev.title, w - 8, 1), 1, true);
+    }
+  } else if (h >= 20) {
     Ui::text(x + 4, y + 4, truncateToWidth(ev.title, w - 8, 2), 2, true);
   } else {
     Ui::text(x + 4, y + 2, truncateToWidth(ev.title, w - 8, 1), 1, true);
