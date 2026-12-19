@@ -1,0 +1,568 @@
+// book_upload.cpp — Upload your own EPUB/TXT files over local WiFi.
+// See book_upload.h for behaviour, security and EPUB notes.
+//
+// All device-screen drawing goes through Ui:: — no display.* /
+// GxEPD2 calls. The web page is plain HTML served by the ESP32
+// Arduino core WebServer; uploads stream chunk-by-chunk to SD.
+
+#include "book_upload.h"
+
+#include <DNSServer.h>
+#include <FS.h>
+#include <SD.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <cstring>
+#include <vector>
+
+#include "config.h"
+#include "store.h"
+#include "ui.h"
+#include "wifi_setup.h"
+
+namespace eink {
+namespace {
+
+// ---------------------------------------------------------------- constants
+const uint16_t kWebPort = 80;
+const uint16_t kDnsPort = 53;
+const char kTmpPath[] = "/books/.upload.tmp";  // ignored by Reader scan
+const uint32_t kMaxUploadBytes = 64UL * 1024UL * 1024UL;  // 64 MB cap
+
+// Exit button rect (shared by draw + tap).
+const int16_t kExitX = 12;
+const int16_t kExitW = Ui::W - 24;
+const int16_t kExitH = 60;
+int16_t exitY() { return (int16_t)(Ui::H - Ui::NAV_BAR_H - kExitH - 16); }
+
+// ---------------------------------------------------------------- state
+WebServer server(kWebPort);
+DNSServer dnsServer;
+bool g_active = false;        // Upload screen session in progress
+bool g_serving = false;       // web server is up
+bool g_usingAp = false;       // we started the EINK-UPLOAD AP
+bool g_sdReady = false;
+bool g_routesRegistered = false;
+bool g_changed = false;       // upload/delete since last loop() report
+int g_uploadedCount = 0;      // this session
+String g_lastResult;          // e.g. "Added: book.txt (12 KB)"
+String g_error;               // begin() failure shown on screen
+
+// In-flight upload (one file at a time; WebServer is single-client).
+File g_uploadFile;
+bool g_uploadOpen = false;
+bool g_uploadRejected = false;
+String g_uploadName;          // sanitised final filename
+String g_uploadError;
+uint32_t g_uploadBytes = 0;
+
+// ---------------------------------------------------------------- helpers
+String htmlEscape(const String &s) {
+  String out;
+  out.reserve(s.length());
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else if (c == '\'') out += "&#39;";
+    else out += c;
+  }
+  return out;
+}
+
+bool endsWithIgnoreCase(const String &s, const char *suffix) {
+  int n = (int)strlen(suffix);
+  if ((int)s.length() < n) return false;
+  String tail = s.substring(s.length() - n);
+  tail.toLowerCase();
+  return tail == suffix;
+}
+
+// Sanitise an uploaded filename: basename only (no path traversal),
+// .epub/.txt only, unsafe characters replaced, length capped.
+// Returns "" if the extension is not allowed.
+String sanitizeBookFilename(const String &raw) {
+  String name = raw;
+  int slash = name.lastIndexOf('/');
+  int backslash = name.lastIndexOf('\\');
+  int cut = slash > backslash ? slash : backslash;
+  if (cut >= 0) name = name.substring(cut + 1);
+  name.trim();
+
+  String ext;
+  if (endsWithIgnoreCase(name, ".epub")) ext = ".epub";
+  else if (endsWithIgnoreCase(name, ".txt")) ext = ".txt";
+  else return "";
+
+  String stem = name.substring(0, name.length() - ext.length());
+  String clean;
+  for (size_t i = 0; i < stem.length(); i++) {
+    char c = stem[i];
+    if ((uint8_t)c < 0x20 || c == '/' || c == '\\' || c == ':' ||
+        c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+        c == '|') {
+      clean += '-';
+    } else {
+      clean += c;
+    }
+  }
+  // No leading dots/spaces (hidden files, "." / ".."), no trailing
+  // dots/spaces (FAT-hostile).
+  while (clean.length() > 0 && (clean[0] == '.' || clean[0] == ' '))
+    clean = clean.substring(1);
+  while (clean.length() > 0 &&
+         (clean[clean.length() - 1] == '.' ||
+          clean[clean.length() - 1] == ' '))
+    clean = clean.substring(0, clean.length() - 1);
+  if (clean.length() == 0) clean = "book";
+  if (clean.length() > 72) clean = clean.substring(0, 72);
+  return clean + ext;
+}
+
+// "name.ext" -> "name.ext", or "name-1.ext", "name-2.ext", ... if
+// that name is already on the card. Never overwrites a book.
+String uniqueBookFilename(const String &name) {
+  String path = String(BOOKS_DIR) + "/" + name;
+  if (!SD.exists(path)) return name;
+  int dot = name.lastIndexOf('.');
+  String stem = dot > 0 ? name.substring(0, dot) : name;
+  String ext = dot > 0 ? name.substring(dot) : "";
+  for (int i = 1; i < 1000; i++) {
+    String candidate = stem + "-" + String(i) + ext;
+    if (!SD.exists(String(BOOKS_DIR) + "/" + candidate)) return candidate;
+  }
+  return name;  // give up after 999; rename below will fail honestly
+}
+
+String formatSize(uint32_t bytes) {
+  if (bytes < 1024) return String(bytes) + " B";
+  if (bytes < 1024UL * 1024UL)
+    return String((bytes + 512) / 1024) + " KB";
+  return String(bytes / (1024.0f * 1024.0f), 1) + " MB";
+}
+
+struct CardBook {
+  String name;
+  uint32_t size = 0;
+};
+
+// Books currently in /books (same .epub/.txt filter as the Reader).
+std::vector<CardBook> listCardBooks() {
+  std::vector<CardBook> books;
+  if (!g_sdReady) return books;
+  File dir = SD.open(BOOKS_DIR);
+  if (!dir) return books;
+  while (true) {
+    File entry = dir.openNextFile();
+    if (!entry) break;
+    String name = entry.name();
+    int slash = name.lastIndexOf('/');
+    if (slash >= 0) name = name.substring(slash + 1);
+    bool isBook = !entry.isDirectory() &&
+                  (endsWithIgnoreCase(name, ".epub") ||
+                   endsWithIgnoreCase(name, ".txt"));
+    uint32_t size = isBook ? (uint32_t)entry.size() : 0;
+    entry.close();
+    if (isBook) books.push_back({name, size});
+  }
+  dir.close();
+  // Simple sort by name (book counts are small).
+  for (size_t i = 0; i < books.size(); i++) {
+    for (size_t j = i + 1; j < books.size(); j++) {
+      String a = books[i].name; a.toLowerCase();
+      String b = books[j].name; b.toLowerCase();
+      if (b < a) {
+        CardBook tmp = books[i];
+        books[i] = books[j];
+        books[j] = tmp;
+      }
+    }
+  }
+  return books;
+}
+
+// ---------------------------------------------------------------- web page
+String pageHead(const String &title) {
+  String h;
+  h += "<!DOCTYPE html><html><head><meta charset=\"utf-8\">";
+  h += "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">";
+  h += "<title>" + htmlEscape(title) + "</title>";
+  h += "<style>body{font-family:sans-serif;max-width:520px;margin:1em auto;"
+       "padding:0 1em;line-height:1.4}button{padding:.7em 1.5em;font-size:1em}"
+       "input[type=file]{margin:.5em 0}.status{color:#555;font-size:.9em}"
+       ".err{color:#b00;font-weight:bold}.ok{color:#070;font-weight:bold}"
+       "li{margin:.4em 0}form.del{display:inline}form.del button{padding:.2em .7em;"
+       "font-size:.9em}</style></head><body>\n";
+  h += "<p class=\"status\">Device: E-ink Display &mdash; LILYGO T5 S3 Pro Lite</p>\n";
+  return h;
+}
+
+String uploadFormAndList() {
+  String page;
+  page += "<h2>Upload a book</h2>\n";
+  page += "<p>Choose one of your own <b>.epub</b> or <b>.txt</b> files. "
+          "It is saved to the TF card (<code>/books</code>) and shows up "
+          "in the Reader when you exit the Upload screen on the device. "
+          "One file at a time; a name that already exists is kept as "
+          "<code>name-1</code>, <code>name-2</code>, etc.</p>\n";
+  page += "<form method=\"POST\" action=\"/upload\" "
+          "enctype=\"multipart/form-data\">\n";
+  page += "<input type=\"file\" name=\"book\" accept=\".epub,.txt\" required><br>\n";
+  page += "<button type=\"submit\">Upload</button>\n</form>\n";
+  page += "<p class=\"status\">Note: TXT always opens in this build. "
+          "Some EPUBs use compression this build cannot open yet and "
+          "will show &ldquo;convert to TXT&rdquo; in the Reader.</p>\n";
+
+  std::vector<CardBook> books = listCardBooks();
+  page += "<h2>Books on the card (" + String((int)books.size()) + ")</h2>\n";
+  if (books.empty()) {
+    page += "<p><i>No books yet.</i></p>\n";
+  } else {
+    page += "<ul>\n";
+    for (const auto &b : books) {
+      page += "<li>" + htmlEscape(b.name) + " (" + formatSize(b.size) + ") ";
+      page += "<form class=\"del\" method=\"POST\" action=\"/delete\" "
+              "onsubmit=\"return confirm('Delete this book from the card?')\">";
+      page += "<input type=\"hidden\" name=\"name\" value=\"" +
+              htmlEscape(b.name) + "\">";
+      page += "<button type=\"submit\">Delete</button></form></li>\n";
+    }
+    page += "</ul>\n";
+  }
+  page += "<p class=\"status\">This page only works while the Upload "
+          "screen is open on the device. Exit that screen when done.</p>\n";
+  page += "</body></html>\n";
+  return page;
+}
+
+void handleRoot() {
+  String page = pageHead("E-ink Display — Upload Books");
+  page += "<h1>Upload Books</h1>\n";
+  page += uploadFormAndList();
+  server.send(200, "text/html", page);
+}
+
+void closeUploadFile(bool removeTmp) {
+  if (g_uploadOpen) {
+    g_uploadFile.close();
+    g_uploadOpen = false;
+  }
+  if (removeTmp && g_sdReady) SD.remove(kTmpPath);
+}
+
+// Multipart file handler: called for each chunk of the upload.
+// Streams straight to the temp file on SD — the book is never
+// loaded into RAM.
+void handleUploadFile() {
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    g_uploadRejected = false;
+    g_uploadError = "";
+    g_uploadBytes = 0;
+    g_uploadName = sanitizeBookFilename(upload.filename);
+    if (!g_sdReady) {
+      g_uploadRejected = true;
+      g_uploadError = "No SD card in the device.";
+    } else if (g_uploadName.length() == 0) {
+      g_uploadRejected = true;
+      g_uploadError = "Only .epub and .txt files are accepted.";
+    } else {
+      SD.mkdir(BOOKS_DIR);
+      SD.remove(kTmpPath);  // stale temp from an aborted upload
+      g_uploadFile = SD.open(kTmpPath, FILE_WRITE);
+      g_uploadOpen = (bool)g_uploadFile;
+      if (!g_uploadOpen) {
+        g_uploadRejected = true;
+        g_uploadError = "Could not open the SD card for writing.";
+      }
+    }
+    Serial.print("[book-upload] start: ");
+    Serial.println(upload.filename);
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (g_uploadRejected || !g_uploadOpen) return;  // discard chunks
+    g_uploadBytes += upload.currentSize;
+    if (g_uploadBytes > kMaxUploadBytes) {
+      g_uploadRejected = true;
+      g_uploadError = "File is larger than 64 MB.";
+      closeUploadFile(true);
+      return;
+    }
+    size_t written = g_uploadFile.write(upload.buf, upload.currentSize);
+    if (written != upload.currentSize) {
+      g_uploadRejected = true;
+      g_uploadError = "SD card write failed (card full?).";
+      closeUploadFile(true);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (g_uploadOpen) {
+      g_uploadFile.close();
+      g_uploadOpen = false;
+    }
+    Serial.print("[book-upload] end: ");
+    Serial.print(g_uploadBytes);
+    Serial.println(" bytes");
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    g_uploadRejected = true;
+    g_uploadError = "Upload was interrupted.";
+    closeUploadFile(true);
+    Serial.println("[book-upload] aborted");
+  }
+}
+
+// Runs after the multipart body is fully received: move the temp
+// file into /books under its final (unique) name and report.
+void handleUploadDone() {
+  String page = pageHead("Upload — E-ink Display");
+  bool ok = false;
+  String finalName;
+  if (g_uploadRejected) {
+    closeUploadFile(true);
+  } else if (g_uploadBytes == 0) {
+    g_uploadError = "That file was empty.";
+    closeUploadFile(true);
+  } else {
+    finalName = uniqueBookFilename(g_uploadName);
+    String finalPath = String(BOOKS_DIR) + "/" + finalName;
+    ok = SD.rename(kTmpPath, finalPath);
+    if (!ok) {
+      g_uploadError = "Could not save the book to the SD card.";
+      SD.remove(kTmpPath);
+    }
+  }
+
+  if (ok) {
+    g_uploadedCount++;
+    g_changed = true;
+    g_lastResult = "Added: " + finalName + " (" +
+                   formatSize(g_uploadBytes) + ")";
+    page += "<h1>Uploaded</h1>\n";
+    page += "<p class=\"ok\">" + htmlEscape(finalName) + " (" +
+            formatSize(g_uploadBytes) + ") is on the card.</p>\n";
+    page += "<p>Exit the Upload screen on the device and it will be "
+            "in the Reader list. Upload another below if you like.</p>\n";
+    Serial.print("[book-upload] saved ");
+    Serial.println(finalName);
+  } else {
+    if (g_uploadError.length() == 0)
+      g_uploadError = "Upload failed — please try again.";
+    g_lastResult = "Upload failed: " + g_uploadError;
+    g_changed = true;
+    page += "<h1>Upload failed</h1>\n";
+    page += "<p class=\"err\">" + htmlEscape(g_uploadError) + "</p>\n";
+    Serial.print("[book-upload] failed: ");
+    Serial.println(g_uploadError);
+  }
+  page += uploadFormAndList();
+  server.send(ok ? 200 : 400, "text/html", page);
+}
+
+void handleDelete() {
+  // Same sanitising as upload: basename only, .epub/.txt only, so
+  // this can only ever remove a book inside /books.
+  String name = sanitizeBookFilename(server.arg("name"));
+  String page = pageHead("Delete — E-ink Display");
+  bool ok = false;
+  if (g_sdReady && name.length() > 0) {
+    ok = SD.remove(String(BOOKS_DIR) + "/" + name);
+  }
+  if (ok) {
+    g_changed = true;
+    g_lastResult = "Deleted: " + name;
+    page += "<h1>Deleted</h1>\n";
+    page += "<p class=\"ok\">" + htmlEscape(name) +
+            " was removed from the card.</p>\n";
+    Serial.print("[book-upload] deleted ");
+    Serial.println(name);
+  } else {
+    page += "<h1>Delete failed</h1>\n";
+    page += "<p class=\"err\">That book could not be deleted "
+            "(already gone?).</p>\n";
+  }
+  page += uploadFormAndList();
+  server.send(ok ? 200 : 400, "text/html", page);
+}
+
+void handleNotFound() {
+  // Captive-portal friendly (AP mode): unknown paths go to the page.
+  server.sendHeader("Location", "/");
+  server.send(302, "text/plain", "");
+}
+
+void registerRoutes() {
+  if (g_routesRegistered) return;
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/upload", HTTP_POST, handleUploadDone, handleUploadFile);
+  server.on("/delete", HTTP_POST, handleDelete);
+  server.onNotFound(handleNotFound);
+  g_routesRegistered = true;
+}
+
+bool startAp() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP);
+  IPAddress apIp(192, 168, 4, 1);
+  IPAddress gateway(192, 168, 4, 1);
+  IPAddress subnet(255, 255, 255, 0);
+  WiFi.softAPConfig(apIp, gateway, subnet);
+  bool apOk = (strlen(UPLOAD_AP_PASS) == 0)
+                  ? WiFi.softAP(UPLOAD_AP_SSID)
+                  : WiFi.softAP(UPLOAD_AP_SSID, UPLOAD_AP_PASS);
+  if (!apOk) return false;
+  dnsServer.start(kDnsPort, "*", WiFi.softAPIP());
+  Serial.print("[book-upload] AP up: ");
+  Serial.print(UPLOAD_AP_SSID);
+  Serial.print(" @ ");
+  Serial.println(WiFi.softAPIP());
+  return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- public API
+
+bool bookUploadBegin() {
+  if (g_active) return g_serving;
+  g_active = true;
+  g_serving = false;
+  g_usingAp = false;
+  g_changed = false;
+  g_uploadedCount = 0;
+  g_lastResult = "";
+  g_error = "";
+
+  // Card first: no SD, no server — the screen says so plainly.
+  // refreshSd() also picks up a card inserted after boot.
+  g_sdReady = Store::refreshSd();
+  if (!g_sdReady) {
+    g_error = "No SD card found.";
+    Serial.println("[book-upload] no SD card");
+    return false;
+  }
+  SD.mkdir(BOOKS_DIR);
+
+  // Known WiFi if available, own AP otherwise.
+  if (WiFi.status() == WL_CONNECTED || wifiSetupConnectSaved()) {
+    g_usingAp = false;
+    Serial.print("[book-upload] serving on WiFi @ ");
+    Serial.println(WiFi.localIP());
+  } else if (startAp()) {
+    g_usingAp = true;
+  } else {
+    g_error = "Could not start WiFi.";
+    Serial.println("[book-upload] WiFi/AP start failed");
+    return false;
+  }
+
+  registerRoutes();
+  server.begin();
+  g_serving = true;
+  return true;
+}
+
+bool bookUploadLoop() {
+  if (!g_active || !g_serving) return false;
+  if (g_usingAp) dnsServer.processNextRequest();
+  server.handleClient();
+  bool changed = g_changed;
+  g_changed = false;
+  return changed;
+}
+
+void bookUploadStop() {
+  if (!g_active) return;
+  closeUploadFile(true);  // drop any half-finished upload
+  if (g_serving) server.stop();
+  if (g_usingAp) {
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);  // back to normal; reconnects on next fetch
+  }
+  g_active = false;
+  g_serving = false;
+  g_usingAp = false;
+  Serial.println("[book-upload] stopped");
+}
+
+bool bookUploadActive() { return g_active; }
+bool bookUploadSdReady() { return g_sdReady; }
+bool bookUploadUsingAp() { return g_usingAp; }
+
+String bookUploadUrl() {
+  if (!g_serving) return "";
+  IPAddress ip = g_usingAp ? WiFi.softAPIP() : WiFi.localIP();
+  return "http://" + ip.toString() + "/";
+}
+
+void bookUploadDraw(const String &timeStr, uint8_t batteryPct) {
+  Ui::clear();
+  Ui::statusBar(timeStr, batteryPct, g_serving);
+  Ui::header("Upload books");
+  int16_t y = Ui::CONTENT_Y + 64;
+
+  if (!g_sdReady) {
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "No SD card found. Insert a TF / microSD card, "
+                         "then exit and try again.", 2) * 20 + 16;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "Your books are stored in /books on the card.", 2) * 20;
+  } else if (!g_serving) {
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         g_error.length() > 0 ? g_error
+                                               : "Upload page is not running.",
+                         2) * 20 + 16;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "Exit and try again.", 2) * 20;
+  } else if (g_usingAp) {
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "1. On your phone or laptop, join this WiFi:", 2) * 20 + 8;
+    Ui::textCentered(0, y, Ui::W, UPLOAD_AP_SSID, 3, true);
+    y += 44;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "2. Open this address (it may pop up by itself):", 2) * 20 + 8;
+    Ui::textCentered(0, y, Ui::W, bookUploadUrl(), 3, true);
+    y += 52;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "3. Choose your own .epub or .txt file and tap Upload.", 2) * 20;
+  } else {
+    String step1 = "1. Phone or laptop on the same WiFi";
+    if (WiFi.SSID().length() > 0) step1 += " (" + WiFi.SSID() + ")";
+    step1 += ".";
+    y += Ui::textWrapped(12, y, Ui::W - 24, step1, 2) * 20 + 8;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "2. Open this address:", 2) * 20 + 8;
+    Ui::textCentered(0, y, Ui::W, bookUploadUrl(), 3, true);
+    y += 52;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "3. Choose your own .epub or .txt file and tap Upload.", 2) * 20;
+  }
+
+  if (g_serving) {
+    y += 24;
+    y += Ui::textWrapped(12, y, Ui::W - 24,
+                         "The page lists the books on the card and can "
+                         "delete them too. It only runs while this "
+                         "screen is open.", 1) * 12;
+  }
+  if (g_uploadedCount > 0) {
+    y += 20;
+    Ui::text(12, y, String(g_uploadedCount) + " uploaded this time", 2, true);
+    y += 28;
+  }
+  if (g_lastResult.length() > 0) {
+    y += 8;
+    Ui::textWrapped(12, y, Ui::W - 24, g_lastResult, 1);
+  }
+
+  Ui::button(kExitX, exitY(), kExitW, kExitH, "Exit — back to Reader");
+  Ui::footerHint("Home circle also exits and stops the upload page.");
+  Ui::refresh(false);
+}
+
+bool bookUploadTap(int16_t x, int16_t y) {
+  return x >= kExitX && x < kExitX + kExitW && y >= exitY() &&
+         y < exitY() + kExitH;
+}
+
+}  // namespace eink

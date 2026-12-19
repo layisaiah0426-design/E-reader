@@ -46,6 +46,14 @@ bool begin() {
 
 bool sdAvailable() { return sdOk; }
 
+bool refreshSd() {
+  if (sdOk) return true;
+  sdOk = SD.begin();
+  Serial.print("Store: SD retry ");
+  Serial.println(sdOk ? "ok" : "still not available");
+  return sdOk;
+}
+
 bool saveJson(const char *key, const String &json) {
   if (!beginPrefs()) return false;
   return prefs.putString(key, json) > 0;

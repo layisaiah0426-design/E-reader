@@ -106,8 +106,26 @@ without asking him first.
 ## Reader
 
 - Books live on the **TF card** in `/books/`.
-- New books: send the book file to the assistant, it is hosted, the
-  device downloads it over WiFi to the SD card on the next Refresh.
+- **Upload your own books** (added Dec 19, 2026): Reader book list
+  -> **Upload books** (also a Settings / Reader per-app settings
+  row). The device serves a plain local web page itself — on known
+  WiFi if a saved network is in range (screen shows
+  `http://<device-IP>/`), otherwise its own open **EINK-UPLOAD**
+  AP with captive DNS (`http://192.168.4.1/`). The form takes one
+  of your own **.epub/.txt** files at a time (other types rejected,
+  filename sanitised, no path traversal, 64 MB cap), streams it in
+  chunks to the card, and renames it into `/books/` (existing names
+  kept as `name-1`, `name-2`, ...). Success/failure page shows
+  filename + size; the page lists books on the card with Delete.
+  No SD card = clear on-screen message, no server. Exit button /
+  Home circle / nav Back stops the server (and AP) and returns to
+  the Reader, which re-scans `/books/` — no reboot. The page only
+  runs while the Upload screen is open; anyone on the same WiFi
+  could reach it meanwhile, so exit when done. Direct TF-card copy
+  into `/books/` also works.
+- Hosted books still work too: send the book file to the assistant,
+  it is hosted, the device downloads it over WiFi to the SD card on
+  the next Refresh.
 - Page mode: **tap right = next, tap left = back, swipe works**.
 - **Endless Scroll mode**: tap / swipe up and down moves a couple of
   lines, no full page turns.

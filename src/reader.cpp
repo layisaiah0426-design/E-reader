@@ -68,6 +68,8 @@ struct RowHit {
 };
 std::vector<RowHit> s_rowHits;
 String s_notice;  // e.g. EPUB-blocked message, shown above the list
+// "Upload books" button on the book list (opens book_upload screen).
+int16_t s_uploadBtnY = -1;  // -1 = not drawn (reading page)
 
 // ------------------------------------------------------------------ helpers
 uint16_t readU16(File &f) {
@@ -888,6 +890,7 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
   s_rowHits.clear();
 
   if (s_open) {
+    s_uploadBtnY = -1;
     // ---- reading page ----
     String topTitle;
     if (s_isEpub && !s_chapters.empty()) {
@@ -933,6 +936,12 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
   // ---- book list ----
   Ui::header("Reader");
   int16_t y = Ui::CONTENT_Y + 52;
+  // Upload your own files: opens the local upload page screen
+  // (src/book_upload.*). Always shown, card or not — that screen
+  // explains the no-SD case.
+  s_uploadBtnY = y;
+  Ui::button(kMargin, y, Ui::W - 2 * kMargin, 52, "Upload books");
+  y += 64;
   if (s_notice.length() > 0) {
     int n = Ui::textWrapped(kMargin, y, Ui::W - 2 * kMargin, s_notice, 1);
     y += n * (8 * 1 + 4) + 8;
@@ -943,9 +952,12 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
     y += 24;
   }
   if (s_cachedList.empty()) {
-    Ui::text(kMargin, y, "No books yet. Add .txt / .epub files to /books", 1);
+    Ui::text(kMargin, y, "No books yet. Tap Upload books above, add", 1);
     y += 24;
-    Ui::text(kMargin, y, "on the TF card, or download one below.", 1);
+    Ui::text(kMargin, y, ".txt / .epub files to /books on the TF card,", 1);
+    y += 24;
+    Ui::text(kMargin, y, "or download a hosted book below.", 1);
+    y += 24;
   }
   for (int i = 0; i < (int)s_cachedList.size() && i < kMaxListRows; i++) {
     const ReaderBook &b = s_cachedList[i];
@@ -976,11 +988,11 @@ void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected) {
     }
     s_rowHits.push_back(hit);
   }
-  Ui::footerHint("Tap a book to open it");
+  Ui::footerHint("Tap a book to open it, or Upload books to add your own");
   Ui::refresh(false);
 }
 
-bool readerTap(int16_t x, int16_t y, const Settings &settings) {
+int readerTap(int16_t x, int16_t y, const Settings &settings) {
   if (s_open) {
     if (s_scrollMode) {
       // Top half = up 2 lines, bottom half = down 2 lines.
@@ -990,32 +1002,37 @@ bool readerTap(int16_t x, int16_t y, const Settings &settings) {
         s_lineOffset += 2;
       }
       clampOffset();
-      return true;
+      return 1;
     }
     // Page mode: left third = back, right third = next.
     if (x < Ui::W / 3) {
       int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
-      if (page <= 0) return true;  // already on first page
+      if (page <= 0) return 1;  // already on first page
       s_lineOffset = (page - 1) * s_linesPerPage;
       clampOffset();
       s_turns++;
       if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
-      return true;
+      return 1;
     }
     if (x > 2 * Ui::W / 3) {
       int page = s_linesPerPage > 0 ? s_lineOffset / s_linesPerPage : 0;
       int next = (page + 1) * s_linesPerPage;
-      if (next >= (int)s_lines.size() && s_lineOffset >= maxLineOffset()) return true;
+      if (next >= (int)s_lines.size() && s_lineOffset >= maxLineOffset()) return 1;
       s_lineOffset = next;
       clampOffset();
       s_turns++;
       if (s_turns % FULL_REFRESH_EVERY_N_TURNS == 0) s_fullRefreshPending = true;
-      return true;
+      return 1;
     }
-    return false;  // middle third: unhandled
+    return 0;  // middle third: unhandled
   }
 
-  // Book list: Download button first, then the row itself.
+  // Book list: Upload books button first (caller opens the upload
+  // screen), then Download buttons, then the rows themselves.
+  if (s_uploadBtnY >= 0 && x >= kMargin && x < Ui::W - kMargin &&
+      y >= s_uploadBtnY && y < s_uploadBtnY + 52) {
+    return 2;
+  }
   for (const auto &hit : s_rowHits) {
     if (hit.hasDownload && x >= hit.dlX && x < hit.dlX + hit.dlW && y >= hit.dlY &&
         y < hit.dlY + hit.dlH) {
@@ -1032,7 +1049,7 @@ bool readerTap(int16_t x, int16_t y, const Settings &settings) {
       }
       if (info.url.length() == 0) {
         Ui::toast("No download URL for this book");
-        return true;
+        return 1;
       }
       if (downloadBook(info)) {
         Ui::toast("Downloaded " + b.title);
@@ -1040,16 +1057,16 @@ bool readerTap(int16_t x, int16_t y, const Settings &settings) {
       } else {
         Ui::toast("Download failed");
       }
-      return true;
+      return 1;
     }
     if (x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h) {
       const ReaderBook &b = s_cachedList[hit.index];
-      if (!b.onCard) return true;  // hosted row: use its Download button
+      if (!b.onCard) return 1;  // hosted row: use its Download button
       readerOpenBook(b, settings);
-      return true;
+      return 1;
     }
   }
-  return false;
+  return 0;
 }
 
 bool readerSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2,

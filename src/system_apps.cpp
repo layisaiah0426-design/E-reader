@@ -82,6 +82,7 @@ enum SettingRow : uint8_t {
   ROW_AMBIENT_DECK,
   ROW_CALENDAR_VIEW,
   ROW_TIMER_FLASH,
+  ROW_UPLOAD_BOOKS,  // action row (not a setting): opens book upload
   ROW_COUNT
 };
 
@@ -99,6 +100,7 @@ String settingRowLabel(uint8_t row) {
     case ROW_AMBIENT_DECK: return "Ambient deck";
     case ROW_CALENDAR_VIEW: return "Calendar view";
     case ROW_TIMER_FLASH: return "Flash when timer done";
+    case ROW_UPLOAD_BOOKS: return "Upload books";
     default: return "";
   }
 }
@@ -118,6 +120,7 @@ String settingRowValue(uint8_t row, const Settings &s) {
       return s.ambientDeck.length() == 0 ? "All decks" : s.ambientDeck;
     case ROW_CALENDAR_VIEW: return calendarViewLabel(s.calendarDefaultView);
     case ROW_TIMER_FLASH: return onOff(s.timerFlashOnDone);
+    case ROW_UPLOAD_BOOKS: return "Open >";
     default: return "";
   }
 }
@@ -171,6 +174,8 @@ bool applySettingRow(uint8_t row, Settings &s) {
     case ROW_TIMER_FLASH:
       s.timerFlashOnDone = !s.timerFlashOnDone;
       return true;
+    case ROW_UPLOAD_BOOKS:
+      return false;  // action row: settingsTap reports it as 2
     default:
       return false;
   }
@@ -198,6 +203,7 @@ uint8_t perAppRows(const String &appName, uint8_t *out, uint8_t maxOut) {
   if (appName.equalsIgnoreCase("Reader")) {
     add(ROW_FONT_SIZE);
     add(ROW_READER_MODE);
+    add(ROW_UPLOAD_BOOKS);
   } else if (appName.equalsIgnoreCase("Timer")) {
     add(ROW_TIMER_FLASH);
   } else if (appName.equalsIgnoreCase("News")) {
@@ -531,15 +537,16 @@ void settingsDraw(Settings &s, const String &timeStr,
   refresh(fullRefreshDue(redraws));
 }
 
-bool settingsTap(int16_t x, int16_t y, Settings &s) {
+int settingsTap(int16_t x, int16_t y, Settings &s) {
   for (uint8_t i = 0; i < g_settingsRowCount; i++) {
     const RowRect &r = g_settingsRows[i];
     if (!inRect(x, y, r.x, r.y, r.w, r.h)) continue;
-    if (!applySettingRow(r.row, s)) return false;
+    if (r.row == ROW_UPLOAD_BOOKS) return 2;  // caller opens upload
+    if (!applySettingRow(r.row, s)) return 0;
     Store::saveSettings(s);
-    return true;
+    return 1;
   }
-  return false;
+  return 0;
 }
 
 // =====================================================================
@@ -569,16 +576,17 @@ void perAppSettingsDraw(const String &appName, Settings &s) {
   }
 }
 
-bool perAppSettingsTap(int16_t x, int16_t y, const String &appName, Settings &s) {
+int perAppSettingsTap(int16_t x, int16_t y, const String &appName, Settings &s) {
   (void)appName;  // rows were recorded by perAppSettingsDraw
   for (uint8_t i = 0; i < g_perAppRowCount; i++) {
     const RowRect &r = g_perAppRows[i];
     if (!inRect(x, y, r.x, r.y, r.w, r.h)) continue;
-    if (!applySettingRow(r.row, s)) return false;
+    if (r.row == ROW_UPLOAD_BOOKS) return 2;  // caller opens upload
+    if (!applySettingRow(r.row, s)) return 0;
     Store::saveSettings(s);
-    return true;
+    return 1;
   }
-  return false;
+  return 0;
 }
 
 // =====================================================================

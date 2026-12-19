@@ -47,11 +47,12 @@ String captureCurrentText();
 // its value; changes persist via Store::saveSettings.
 void settingsDraw(Settings &s, const String &timeStr,
                   uint8_t batteryPct, bool wifiConnected);
-// Returns true if a setting changed (and was saved).
-bool settingsTap(int16_t x, int16_t y, Settings &s);
+// Returns 0 = nothing, 1 = a setting changed (and was saved),
+// 2 = "Upload books" row tapped (caller opens the upload screen).
+int settingsTap(int16_t x, int16_t y, Settings &s);
 
 // Per-app settings: draws only the settings relevant to one app.
-//   Reader: font size + scroll mode
+//   Reader: font size + scroll mode + Upload books (action row)
 //   Timer: flash on done
 //   News: summaries
 //   Flashcards: mode (FSRS / Shuffle / In Order), daily goal,
@@ -60,8 +61,8 @@ bool settingsTap(int16_t x, int16_t y, Settings &s);
 // Any other app name draws a "no settings" message.
 void perAppSettingsDraw(const String &appName, Settings &s);
 // Tap handler for the per-app rows drawn by perAppSettingsDraw.
-// Returns true if a setting changed (and was saved).
-bool perAppSettingsTap(int16_t x, int16_t y, const String &appName, Settings &s);
+// Returns 0 / 1 / 2 like settingsTap (2 = Upload books).
+int perAppSettingsTap(int16_t x, int16_t y, const String &appName, Settings &s);
 
 // Control Center panel (drag down from top right).
 void controlCenterDraw(bool wifiConnected, const String &ssid,

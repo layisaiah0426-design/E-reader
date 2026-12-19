@@ -43,6 +43,10 @@ String loadGame(const String &game);
 bool clearGame(const String &game);
 
 bool sdAvailable();
+// Re-try SD.begin() if no card was found at boot (e.g. a card
+// inserted later, before opening Upload books). True if a card is
+// available now. No-op when one already is.
+bool refreshSd();
 
 }  // namespace Store
 }  // namespace eink

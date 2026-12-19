@@ -24,6 +24,10 @@
  *    always showing, tap to reveal, rate, next due card appears.
  *    Inspired by the Rekadeck; still a multi-app device, and the
  *    no-auto-timeout rule stands (power = Shelby photo).
+ *  - Upload books (Reader list / Settings): Isaiah uploads his own
+ *    .epub/.txt files from phone/laptop over local WiFi (known
+ *    network, or the device's EINK-UPLOAD AP) straight to /books
+ *    on the TF card. Server runs only while that screen is open.
  */
 
 #include <Arduino.h>
@@ -47,6 +51,7 @@
 #include "../src/games_a.h"
 #include "../src/games_b.h"
 #include "../src/reader.h"
+#include "../src/book_upload.h"
 #include "../src/wifi_setup.h"
 
 using namespace eink;
@@ -76,6 +81,7 @@ enum class Screen {
   CALENDAR,
   HOMEWORK,
   READER,       // book list + reading (reader module owns both)
+  BOOK_UPLOAD,  // upload your own books over local WiFi (book_upload)
   TIMER,
   SPOTIFY,
   NEWS,
@@ -152,6 +158,8 @@ void drawGamesPicker();
 void drawUpdatePicker();
 void drawSleepPhoto();
 void drawScreen(Screen s);
+void openBookUpload();
+void closeBookUploadToReader();
 void goHome();
 void sleepToPhoto();
 void toggleBacklight();
@@ -228,9 +236,13 @@ void loop() {
     pixelPetTick(1);  // 1 minute of pet time
   }
 
+  if (currentScreen == Screen::BOOK_UPLOAD && bookUploadLoop()) {
+    drawScreen(Screen::BOOK_UPLOAD);  // upload/delete finished: update result
+  }
+
   checkTimerDone();
   warnBatteryIfLow();
-  delay(50);
+  delay(currentScreen == Screen::BOOK_UPLOAD ? 2 : 50);
 }
 
 // ---------------------------------------------------------------- display
@@ -449,7 +461,14 @@ void drawScreen(Screen s) {
     case Screen::DIGEST: digestDraw(hosted, currentTimeStr, batteryPercent, wifi); break;
     case Screen::CALENDAR: calendarDraw(hosted.calendar, currentTimeStr, batteryPercent, wifi); break;
     case Screen::HOMEWORK: homeworkDraw(hosted.homework, todayKey, currentTimeStr, batteryPercent, wifi); break;
-    case Screen::READER: readerDraw(currentTimeStr, batteryPercent, wifi); break;
+    case Screen::READER:
+      // Re-scan /books on every entry to the list, so books added
+      // via Upload books (or copied to the card) appear with no
+      // reboot. An open book keeps its place.
+      if (!readerIsOpen()) readerListBooks(hosted.books);
+      readerDraw(currentTimeStr, batteryPercent, wifi);
+      break;
+    case Screen::BOOK_UPLOAD: bookUploadDraw(currentTimeStr, batteryPercent); break;
     case Screen::TIMER: drawTimer(); break;
     case Screen::SPOTIFY: spotifyDraw(currentTimeStr, batteryPercent, wifi); break;
     case Screen::NEWS: newsDraw(hosted.news, currentTimeStr, batteryPercent, wifi); break;
@@ -467,9 +486,27 @@ void drawScreen(Screen s) {
   }
 }
 
+void openBookUpload() {
+  // Feedback first: joining saved WiFi can block for a few seconds.
+  Ui::clear();
+  Ui::statusBar(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
+  Ui::header("Upload books");
+  Ui::textWrapped(12, Ui::CONTENT_Y + 64, Ui::W - 24,
+                  "Starting the upload page...", 2);
+  Ui::refresh(false);
+  bookUploadBegin();  // known WiFi, else EINK-UPLOAD AP; no-SD handled inside
+  drawScreen(Screen::BOOK_UPLOAD);
+}
+
+void closeBookUploadToReader() {
+  bookUploadStop();  // server + AP off; Reader re-scans /books on entry
+  drawScreen(Screen::READER);
+}
+
 void goHome() {
   if (currentScreen == Screen::GAME) saveActiveGame();
   if (currentScreen == Screen::AMBIENT) ambientReset();  // Home circle exits ambient
+  if (currentScreen == Screen::BOOK_UPLOAD) bookUploadStop();  // Home circle exits upload
   if (currentScreen == Screen::READER && readerIsOpen()) readerCloseBook();
   drawScreen(Screen::HOME);
 }
@@ -480,6 +517,7 @@ void sleepToPhoto() {
   // NO auto timeout — this is only called from the power button.
   if (currentScreen == Screen::GAME) saveActiveGame();
   if (currentScreen == Screen::AMBIENT) ambientReset();
+  if (currentScreen == Screen::BOOK_UPLOAD) bookUploadStop();
   if (readerIsOpen()) readerCloseBook();
   drawScreen(Screen::SLEEP_PHOTO);
   // TODO: deep sleep (esp_deep_sleep_start), wake on power button /
@@ -568,11 +606,14 @@ void onTouch(int16_t x, int16_t y) {
     if (x < Ui::W / 3) {
       // Back: leave a game (saving it) or a book, else Home.
       if (currentScreen == Screen::GAME) { saveActiveGame(); drawScreen(Screen::GAMES_PICKER); return; }
+      if (currentScreen == Screen::BOOK_UPLOAD) { closeBookUploadToReader(); return; }
       if (currentScreen == Screen::AMBIENT) { ambientReset(); drawScreen(Screen::FLASHCARDS); return; }
       if (currentScreen == Screen::READER && readerIsOpen()) { readerCloseBook(); readerDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED); return; }
       goHome();
     } else if (x < 2 * Ui::W / 3) {
       goHome();
+    } else if (currentScreen == Screen::BOOK_UPLOAD) {
+      drawScreen(Screen::BOOK_UPLOAD);  // Refresh would strand the server; stay
     } else {
       drawScreen(Screen::UPDATE_PICKER);
     }
@@ -601,8 +642,14 @@ void onTouch(int16_t x, int16_t y) {
       break;
     case Screen::HOMEWORK:
       break;  // list only, no taps yet
-    case Screen::READER:
-      if (readerTap(x, y, settings)) drawScreen(Screen::READER);
+    case Screen::READER: {
+      int action = readerTap(x, y, settings);
+      if (action == 2) openBookUpload();
+      else if (action == 1) drawScreen(Screen::READER);
+      break;
+    }
+    case Screen::BOOK_UPLOAD:
+      if (bookUploadTap(x, y)) closeBookUploadToReader();  // Exit button
       break;
     case Screen::TIMER: {
       if (timerRunning) {
@@ -691,12 +738,16 @@ void onTouch(int16_t x, int16_t y) {
       else captureDraw(currentTimeStr, batteryPercent, WiFi.status() == WL_CONNECTED);
       break;
     }
-    case Screen::SETTINGS:
-      if (settingsTap(x, y, settings)) {
+    case Screen::SETTINGS: {
+      int action = settingsTap(x, y, settings);
+      if (action == 2) {
+        openBookUpload();  // Upload books row
+      } else if (action == 1) {
         settings = Store::loadSettings();
         drawScreen(Screen::SETTINGS);
       }
       break;
+    }
     case Screen::UPDATE_PICKER: {
       int16_t baseY = Ui::CONTENT_Y + 60;
       for (int i = 0; i < 6; i++) {
@@ -745,6 +796,7 @@ void onTouch(int16_t x, int16_t y) {
 }
 
 void onSwipe(int16_t x1, int16_t y1, int16_t x2, int16_t y2) {
+  if (currentScreen == Screen::BOOK_UPLOAD) return;  // server stays until Exit/Home
   // Drag down from top right = Control Center.
   if (y2 > y1 + 80 && x1 > Ui::W * 3 / 4 && y1 < 80) {
     drawScreen(Screen::CONTROL_CENTER);

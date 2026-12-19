@@ -4,7 +4,7 @@ Arduino firmware for Isaiah's LILYGO T5 E-Paper S3 Pro Lite e-ink
 device. The app layer is implemented — Calendar, Digest, News,
 Homework, Flashcards, Habits, Weather, Capture, Settings, Control
 Center, Spotify remote, all 9 games, Reader (TXT + stored-only EPUB),
-and hotspot WiFi setup — but the **display is not wired up yet**
+upload-your-own-books over local WiFi, and hotspot WiFi setup — but the **display is not wired up yet**
 (the GxEPD2 constructor is intentionally commented out pending the
 Lite pinmap confirmation), so this is **not yet install-ready**.
 See `docs/DESIGN.md` for the full locked design, and the Status
@@ -42,8 +42,10 @@ No GPS, no LoRa on the Lite. WiFi + BLE 5 only.
   page (a book, etc.) because e-ink holds the image with no power.
 - Home circle (capacitive): Home. io21 button: warm backlight on/off.
   RST / BOOT are not daily buttons.
-- Books: send a book file to the assistant, it is hosted, the device
-  downloads it over WiFi to the SD card. TF card is the main book store.
+- Books: upload your own .epub/.txt files yourself over local WiFi
+  (Reader -> Upload books, see below), copy them straight onto the TF
+  card, or send a book file to the assistant to be hosted for the
+  device to download. TF card is the main book store.
 
 ## Flashing
 
@@ -82,9 +84,41 @@ click Upload.
    setup page, enter your home WiFi (and Rexburg apartment WiFi).
 3. The device saves both networks, restarts, connects, and fetches the
    hosted JSON.
-4. Put books on the TF card, or send a book file to the assistant — it
-   will be hosted and the device downloads it to the SD card on the next
-   Refresh.
+4. Add your own books: Reader -> **Upload books** (below), copy
+   .epub/.txt files into `/books` on the TF card, or send a book file
+   to the assistant — it will be hosted and the device downloads it to
+   the SD card on the next Refresh.
+
+## Upload your own books
+
+No assistant or hosted page needed — the device serves the upload
+page itself:
+
+1. Insert a TF / microSD card (books live in `/books` on it). No
+   card = the Upload screen says so and nothing starts.
+2. On the device: **Reader -> Upload books** (also in Settings, and
+   in Reader per-app settings).
+3. If a saved WiFi network is in range, the screen shows an address
+   like `http://192.168.1.123/` — open it on a phone/laptop on the
+   same WiFi. If no known WiFi is available, the device makes its
+   own WiFi, **EINK-UPLOAD**: join it on your phone, then open
+   `http://192.168.4.1/` (the page may pop up by itself).
+4. Choose one of your own **.epub** or **.txt** files and tap
+   Upload. Other file types are rejected. The file streams to the
+   card (64 MB cap); a name that already exists is kept as
+   `name-1`, `name-2`, etc. instead of overwriting. The page shows
+   success/failure with the filename and size, lists the books on
+   the card, and can delete them.
+5. Tap **Exit** on the device (or the Home circle). The upload page
+   stops, and the Reader re-scans `/books` — new books are in the
+   list, no reboot needed.
+
+Notes: the upload page only runs while the Upload screen is open;
+while it is open, anyone on the same WiFi (or in range of the open
+EINK-UPLOAD hotspot) could open it, so exit when done. Copying
+files directly onto the TF card in `/books` also works. TXT always
+opens; some EPUBs use compression this build cannot open yet and
+show "convert to TXT" in the Reader (see Status).
 
 ## Hosted-page JSON format
 
@@ -193,6 +227,7 @@ e-ink-firmware/
     games_a.h / .cpp         Chess, Sudoku, Solitaire, Minesweeper
     games_b.h / .cpp         2048, Blackjack, Trail West, Pixel Pet, Poker
     reader.h / .cpp          EPUB/TXT reader + WiFi book download
+    book_upload.h / .cpp     upload your own books over local WiFi
     wifi_setup.h / .cpp      hotspot setup web page (first boot)
   docs/
     DESIGN.md                full locked design list
@@ -206,8 +241,8 @@ e-ink-firmware/
 
 **Compiles: YES.** `pio run` (PlatformIO Core 6.2.0, framework-arduinoespressif32
 ~4.40000.0, GxEPD2 1.6.9, ArduinoJson 7.4.3) succeeds — last verified
-2026-12-15 (FSRS + ambient desk mode added). `firmware.bin` 1,340,832
-bytes; RAM 16.5% (54,204 / 327,680), Flash 39.3% (1,313,444 / 3,342,336). 12 compiler warnings, all reviewed
+2026-12-19 (upload your own books added). `firmware.bin` 1,352,432
+bytes; RAM 16.7% (54,812 / 327,680), Flash 39.6% (1,324,240 / 3,342,336). 12 compiler warnings, all reviewed
 and benign: 4× "possibly dangling reference" false positives on ArduinoJson
 `doc["x"] | ""` (values are copied into Strings while the document is
 alive), 4× int→int16_t narrowing on small screen coordinates, 2×
@@ -255,7 +290,12 @@ Implemented:
   (drag down from top right)
 - Reader: TXT books from the SD card, page + endless Scroll modes,
   font size from Settings, page % + time left, progress saved per
-  book, WiFi book download to SD (streamed, 4 KB chunks)
+  book, WiFi book download to SD (streamed, 4 KB chunks), and
+  **Upload books**: upload your own .epub/.txt from phone/laptop
+  over local WiFi (known network, else the EINK-UPLOAD AP) straight
+  to `/books` on the card, with list + delete on the web page;
+  server runs only while the Upload screen is open, Reader
+  re-scans on exit (no reboot)
 - General timer: presets 5/15/25/45 + custom, on done the screen
   flashes 1 second and displays "Timer Done"
 - Spotify remote: Now Playing + queue display, play/pause/skip/volume

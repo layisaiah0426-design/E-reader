@@ -70,12 +70,17 @@ void readerCloseBook();
 // Draw the book list OR the current reading page (with status bar).
 void readerDraw(const String &timeStr, uint8_t batteryPct, bool wifiConnected);
 
-// List tap: open a book / start a download. Reading tap, page mode:
+// List tap: open a book / start a download / "Upload books" button
+// (top of the list — upload your own .epub/.txt, see book_upload.h).
+// Reading tap, page mode:
 //   tap left third = previous page, right third = next page
-//   (middle third is unhandled, returns false).
+//   (middle third is unhandled).
 // Reading tap, scroll mode: tap top half = up 2 lines, bottom half =
-//   down 2 lines. Returns true if the tap was handled.
-bool readerTap(int16_t x, int16_t y, const Settings &settings);
+//   down 2 lines.
+// Returns 0 = unhandled, 1 = handled (redraw Reader),
+// 2 = Upload books tapped (caller opens the upload screen; on exit
+// it re-scans via readerListBooks so new books appear, no reboot).
+int readerTap(int16_t x, int16_t y, const Settings &settings);
 
 // Page mode: swipe left = next page, swipe right = previous page
 // (vertical swipes work the same way). Scroll mode: swipe up/down
