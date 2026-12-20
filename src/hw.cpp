@@ -15,6 +15,14 @@
 extern "C" {
 #include <epdiy.h>
 }
+// epd_board_v7 installs the ESP-IDF I2C driver on I2C_NUM_0
+// (SDA39/SCL40, 100kHz) in epd_init and never deletes it.
+// Arduino Wire also wants I2C_NUM_0: Wire.begin() after epd_init
+// fails ("i2c driver install error") and Wire transactions then
+// hang forever (verified on real Lite 2026-12-20). So with epdiy
+// we share epdiy's IDF driver directly, with a hard timeout on
+// every transaction so nothing can block boot/loop.
+#include <driver/i2c.h>
 #endif
 
 namespace eink {
@@ -25,6 +33,35 @@ bool g_displayReady = false;
 uint8_t g_partialsSinceFull = 0;
 
 // ---------------------------------------------------------------- I2C
+#if EINK_USE_EPDIY
+static const i2c_port_t kI2cPort = I2C_NUM_0;  // epdiy's port
+static const TickType_t kI2cTimeout = pdMS_TO_TICKS(100);
+
+bool i2cWrite(uint8_t addr, const uint8_t *data, size_t len) {
+  return i2c_master_write_to_device(kI2cPort, addr, data, len,
+                                    kI2cTimeout) == ESP_OK;
+}
+
+bool i2cReadReg(uint8_t addr, uint16_t reg, bool reg16, uint8_t *out,
+                size_t len) {
+  uint8_t regBuf[2];
+  size_t regLen = 0;
+  if (reg16) regBuf[regLen++] = (uint8_t)(reg >> 8);
+  regBuf[regLen++] = (uint8_t)(reg & 0xFF);
+  return i2c_master_write_read_device(kI2cPort, addr, regBuf, regLen,
+                                      out, len, kI2cTimeout) == ESP_OK;
+}
+
+bool i2cProbe(uint8_t addr) {
+  i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+  i2c_master_start(cmd);
+  i2c_master_write_byte(cmd, (addr << 1) | I2C_MASTER_WRITE, true);
+  i2c_master_stop(cmd);
+  esp_err_t err = i2c_master_cmd_begin(kI2cPort, cmd, kI2cTimeout);
+  i2c_cmd_link_delete(cmd);
+  return err == ESP_OK;
+}
+#else
 bool i2cWrite(uint8_t addr, const uint8_t *data, size_t len) {
   Wire.beginTransmission(addr);
   Wire.write(data, len);
@@ -41,6 +78,12 @@ bool i2cReadReg(uint8_t addr, uint16_t reg, bool reg16, uint8_t *out,
   for (size_t i = 0; i < len; i++) out[i] = Wire.read();
   return true;
 }
+
+bool i2cProbe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+#endif
 
 bool i2cReadReg8(uint8_t addr, uint8_t reg, uint8_t *out, size_t len) {
   return i2cReadReg(addr, reg, false, out, len);
@@ -123,10 +166,18 @@ bool begin() {
                  "frames render to framebuffer only");
 #endif
 
+#if EINK_USE_EPDIY
+  // Do NOT Wire.begin(): epdiy already owns I2C_NUM_0 (see top).
+  Serial.println("[hw] I2C via epdiy IDF driver (no Wire.begin) + scan...");
+  Serial.flush();
+#else
   Serial.println("[hw] Wire.begin + I2C scan..."); Serial.flush();
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000);
+  Wire.setTimeOut(100);
+#endif
   i2cScanLog();
+  Serial.println("[hw] I2C scan done"); Serial.flush();
 
   Serial.println("[hw] GT911 reset..."); Serial.flush();
   gt911Reset();
@@ -331,8 +382,7 @@ bool pollUserButtonTap() {
 void i2cScanLog() {
   Serial.print("[hw] I2C scan:");
   for (uint8_t addr = 0x08; addr < 0x78; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", addr);
+    if (i2cProbe(addr)) Serial.printf(" 0x%02X", addr);
   }
   Serial.println();
 }
