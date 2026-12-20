@@ -60,8 +60,10 @@ static const uint8_t PIN_RTC_IRQ = 2;
 // (locked design "io21 = backlight" maps to this physical button).
 static const uint8_t PIN_BUTTON_BOOT = 0;   // BOOT / io0 — download mode only
 
-// Capacitive Home circle below the screen — reported by the GT911
-// touch controller as a point below the panel, not a GPIO.
+// Capacitive Home circle below the screen — GT911 capacitive key:
+// status reg 0x814E bit4 HaveKey, 0 touch points (status 0x90).
+// NOT a coordinate below the panel, not GPIO/PCA9535 (verified
+// Dec 20, 2026: coordinate check never fired on real Lite).
 static const uint16_t HOME_CIRCLE_CENTER_X = 270;
 static const uint16_t HOME_CIRCLE_CENTER_Y = 985;  // below the 960px panel, in bezel
 static const uint16_t HOME_CIRCLE_RADIUS   = 28;

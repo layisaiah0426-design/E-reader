@@ -94,12 +94,22 @@ bool i2cReadReg8(uint8_t addr, uint8_t reg, uint8_t *out, size_t len) {
 // low nibble = touch count), points at 0x814F, 8 bytes each:
 // track id, x lo/hi, y lo/hi, size lo/hi, reserved. Write 0 to
 // 0x814E to clear. Address 0x5D when INT is low during reset.
-bool gt911ReadPoint(int16_t &rawX, int16_t &rawY, bool &down) {
+bool gt911ReadPoint(int16_t &rawX, int16_t &rawY, bool &down,
+                    bool &homeKey) {
   down = false;
+  homeKey = false;
   uint8_t status = 0;
   if (!i2cReadReg(PIN_TOUCH_ADDR, 0x814E, true, &status, 1)) return false;
   if (!(status & 0x80)) return true;  // no new data
+  // Home circle = GT911 capacitive key, NOT a coordinate: status
+  // bit4 HaveKey with 0 touch points (status 0x90). Verified on
+  // T5 S3 Pro/Lite by ESPHome port; not GPIO/PCA9535.
+  homeKey = (status & 0x10) != 0;
   uint8_t count = status & 0x0F;
+  if (homeKey || count > 0) {
+    Serial.printf("[hw] gt911 status=0x%02X count=%d homeKey=%d\n",
+                  status, count, homeKey ? 1 : 0);
+  }
   if (count > 0 && count <= 5) {
     uint8_t p[8];
     if (i2cReadReg(PIN_TOUCH_ADDR, 0x814F, true, p, sizeof(p))) {
@@ -151,6 +161,25 @@ bool inHomeZone(int16_t x, int16_t y) {
 
 }  // namespace
 
+// Function button S3 ("IO48" silkscreen) = PCA9535 IO1_2, active low.
+// epd_board_v7 init sets port-1 config to only PWRGOOD|INT inputs,
+// making IO1_2 an OUTPUT — button presses then never read (verified
+// Dec 20, 2026: side button did nothing). Read-modify-write config
+// reg 0x07 to make IO1_2 an input, preserving epdiy's other bits.
+void ensureButtonInput() {
+  uint8_t cfg = 0;
+  if (!i2cReadReg8(0x20, 0x07, &cfg, 1)) {
+    Serial.println("[hw] PCA9535 config read failed");
+    return;
+  }
+  if (!(cfg & 0x04)) {
+    uint8_t buf[2] = {0x07, (uint8_t)(cfg | 0x04)};
+    bool ok = i2cWrite(0x20, buf, sizeof(buf));
+    Serial.printf("[hw] PCA9535 IO1_2 -> input (cfg 0x%02X -> 0x%02X) %s\n",
+                  cfg, cfg | 0x04, ok ? "ok" : "FAILED");
+  }
+}
+
 // ---------------------------------------------------------------- begin
 bool begin() {
 #if EINK_USE_EPDIY
@@ -178,6 +207,7 @@ bool begin() {
 #endif
   i2cScanLog();
   Serial.println("[hw] I2C scan done"); Serial.flush();
+  ensureButtonInput();
 
   Serial.println("[hw] GT911 reset..."); Serial.flush();
   gt911Reset();
@@ -340,8 +370,21 @@ TouchEvent pollTouch() {
   TouchEvent ev;
 
   int16_t rawX = 0, rawY = 0;
-  bool down = false;
-  if (!gt911ReadPoint(rawX, rawY, down)) return ev;
+  bool down = false, homeKey = false;
+  if (!gt911ReadPoint(rawX, rawY, down, homeKey)) return ev;
+
+  // Home key: emit once per press (edge), ignore repeats while held.
+  static bool homeWasDown = false;
+  static uint32_t homeLastMs = 0;
+  if (homeKey && !homeWasDown && millis() - homeLastMs > 300) {
+    homeLastMs = millis();
+    Serial.println("[hw] HOME key press");
+    ev.type = TouchEvent::HOME;
+    ev.x = HOME_CIRCLE_CENTER_X;
+    ev.y = HOME_CIRCLE_CENTER_Y;
+  }
+  homeWasDown = homeKey;
+  if (ev.type == TouchEvent::HOME) return ev;
 
   if (down) {
     int16_t x, y;
@@ -362,6 +405,8 @@ TouchEvent pollTouch() {
 
   if (!wasDown) return ev;
   wasDown = false;
+  Serial.printf("[hw] touch up ui=(%d,%d) homeZone=%d\n", lastX, lastY,
+                inHomeZone(lastX, lastY) ? 1 : 0);
   int16_t dx = lastX - startX, dy = lastY - startY;
   int32_t dist2 = (int32_t)dx * dx + (int32_t)dy * dy;
   if (inHomeZone(startX, startY) || inHomeZone(lastX, lastY)) {
@@ -383,20 +428,48 @@ TouchEvent pollTouch() {
 }
 
 bool pollUserButtonTap() {
-  // PCA9535 input port 1 (reg 0x01), IO1_2 = function button S3,
-  // active low. Read-only: epdiy owns the expander outputs, so this
-  // must never write config/output registers.
+  // PCA9535 input port 1 (reg 0x01), IO1_2 = function button S3
+  // ("IO48" silkscreen), active low. epdiy owns the other port-1
+  // bits; we only RMW the IO1_2 config bit (ensureButtonInput).
+  // PWR button: wired to BQ25896 QON/ship-mode, NOT readable via
+  // PCA9535/BQ25896 registers — firmware cannot detect it (long/
+  // double press = PMIC shutdown on battery). RST = hardware EN
+  // reset, BOOT = GPIO0 download/test only (logged below).
   static bool wasPressed = false;
   static uint32_t pressedAtMs = 0;
   static uint32_t lastPollMs = 0;
+  static uint32_t lastCfgCheckMs = 0;
+  static bool bootWasPressed = false;
   if (millis() - lastPollMs < 40) return false;
   lastPollMs = millis();
+
+  // BOOT (GPIO0): log only, no action in normal run.
+  pinMode(PIN_BUTTON_BOOT, INPUT_PULLUP);
+  bool bootPressed = digitalRead(PIN_BUTTON_BOOT) == LOW;
+  if (bootPressed && !bootWasPressed)
+    Serial.println("[hw] BOOT button press (GPIO0, download/test only)");
+  if (!bootPressed && bootWasPressed)
+    Serial.println("[hw] BOOT button release");
+  bootWasPressed = bootPressed;
+
+  if (millis() - lastCfgCheckMs >= 2000) {
+    lastCfgCheckMs = millis();
+    ensureButtonInput();  // in case epdiy reconfigured port 1
+  }
   uint8_t port1 = 0xFF;
   if (!i2cReadReg8(0x20, 0x01, &port1, 1)) return false;
   bool pressed = !(port1 & 0x04);
   bool tap = false;
-  if (pressed && !wasPressed) pressedAtMs = millis();
-  if (!pressed && wasPressed && millis() - pressedAtMs < 1000) tap = true;
+  if (pressed && !wasPressed) {
+    pressedAtMs = millis();
+    Serial.printf("[hw] function button press (port1=0x%02X)\n", port1);
+  }
+  if (!pressed && wasPressed) {
+    uint32_t held = millis() - pressedAtMs;
+    Serial.printf("[hw] function button release held=%lums\n",
+                  (unsigned long)held);
+    if (held < 1000) tap = true;
+  }
   wasPressed = pressed;
   return tap;
 }
