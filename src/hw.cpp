@@ -221,16 +221,21 @@ void pushFrame(const uint8_t *portraitFb, bool full) {
   }
   uint8_t *fb = epd_hl_get_framebuffer(&hl);
   // Rotate portrait 540x960 into panel-native 960x540, 4bpp both.
+  // EINK_ROTATION=1 = epdiy EPD_ROT_INVERTED_PORTRAIT, which puts
+  // USB-C at the bottom / Home circle down on the T5 S3 Pro/Lite
+  // (verified against epdiy _rotate(): swap, y = height-1-y).
+  // The previous mapping was EPD_ROT_PORTRAIT: text came out
+  // reversed on the real Lite 2026-12-20.
   for (int16_t y = 0; y < (int16_t)DISPLAY_HEIGHT; y++) {
     for (int16_t x = 0; x < (int16_t)DISPLAY_WIDTH; x++) {
       uint8_t byteIn = portraitFb[(y * DISPLAY_WIDTH + x) / 2];
       uint8_t grey = (x & 1) ? (byteIn & 0x0F) : (byteIn >> 4);
 #if EINK_ROTATION == 1
-      int32_t px = (int32_t)DISPLAY_HEIGHT - 1 - y;  // 959..0
-      int32_t py = x;                                // 0..539
-#else
       int32_t px = y;                                // 0..959
       int32_t py = (int32_t)DISPLAY_WIDTH - 1 - x;   // 539..0
+#else
+      int32_t px = (int32_t)DISPLAY_HEIGHT - 1 - y;  // 959..0
+      int32_t py = x;                                // 0..539
 #endif
       uint32_t idx = (uint32_t)(py * DISPLAY_HEIGHT + px);
       if (idx & 1) {
@@ -243,10 +248,27 @@ void pushFrame(const uint8_t *portraitFb, bool full) {
   Serial.printf("[hw] pushFrame %s: poweron...\n", full ? "full" : "partial");
   Serial.flush();
   epd_poweron();
+  static bool firstFrame = true;
+  if (firstFrame) {
+    // Panel still shows the factory image, but hl back_fb starts
+    // all-white, so a diff update only drives changed lines and
+    // leaves factory text/stripes. Clear the whole panel first.
+    firstFrame = false;
+    Serial.println("[hw] pushFrame: first frame, epd_clear..."); Serial.flush();
+    epd_clear();
+    Serial.println("[hw] pushFrame: clear done"); Serial.flush();
+  }
   Serial.println("[hw] pushFrame: update_screen..."); Serial.flush();
-  epd_hl_update_screen(&hl, full ? MODE_GC16 : MODE_DU, 25);
-  Serial.println("[hw] pushFrame: update done, powerdown"); Serial.flush();
-  epd_powerdown();  // rails off, peripherals (touch) stay powered
+  enum EpdDrawError err =
+      epd_hl_update_screen(&hl, full ? MODE_GC16 : MODE_DU, 25);
+  Serial.printf("[hw] pushFrame: update done err=%d, poweroff\n", (int)err);
+  Serial.flush();
+  // NOT epd_powerdown(): that is the basic Lilygo T5 4.7 workaround
+  // (epd_powerdown_lilygo_t5_47) and calls fast_gpio_set_*, which
+  // assert(false)s on ESP32-S3 — the 2026-12-20 reboot loop.
+  // epd_poweroff() dispatches to epd_board_v7's poweroff.
+  epd_poweroff();
+  Serial.println("[hw] pushFrame: poweroff done"); Serial.flush();
 #else
   Serial.printf("[hw] pushFrame %s (no display driver in this build)\n",
                 full ? "full" : "partial");
