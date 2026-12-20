@@ -265,6 +265,7 @@ void loop() {
                   (unsigned long)(millis() / 1000),
                   (unsigned)ESP.getFreeHeap());
     Serial.flush();
+    Hw::logPowerStatus();
   }
   pollHardware();
 

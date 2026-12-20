@@ -409,6 +409,30 @@ int batteryPercent() {
   return soc;
 }
 
+void logPowerStatus() {
+  uint8_t st=0, fl=0, fl2=0, vbat=0, vsys=0, vbus=0, ichg=0, reg09=0;
+  bool ok = i2cReadReg8(0x6B, 0x0B, &st, 1);
+  i2cReadReg8(0x6B, 0x0C, &fl, 1);   // latched faults since last read
+  i2cReadReg8(0x6B, 0x0C, &fl2, 1);  // present faults (datasheet: read twice)
+  i2cReadReg8(0x6B, 0x0E, &vbat, 1);
+  i2cReadReg8(0x6B, 0x0F, &vsys, 1);
+  i2cReadReg8(0x6B, 0x11, &vbus, 1);
+  i2cReadReg8(0x6B, 0x12, &ichg, 1);
+  i2cReadReg8(0x6B, 0x09, &reg09, 1);
+  uint8_t g[2]; int gmv=-1, gma=0, gsoc=-1;
+  if (i2cReadReg8(0x55, 0x08, g, 2)) gmv = g[0] | (g[1] << 8);
+  if (i2cReadReg8(0x55, 0x0C, g, 2)) gma = (int16_t)(g[0] | (g[1] << 8));
+  if (i2cReadReg8(0x55, 0x2C, g, 2)) gsoc = g[0] | (g[1] << 8);
+  Serial.printf("[pwr] ok=%d VBUS_STAT=%d CHRG=%d PG=%d VSYS_STAT=%d "
+                "fault=0x%02X/0x%02X REG09=0x%02X VBAT=%.3f VSYS=%.3f "
+                "VBUS=%.1f ICHG=%dmA gauge=%dmV %dmA soc=%d\n",
+                ok, st >> 5, (st >> 3) & 3, (st >> 2) & 1, st & 1,
+                fl, fl2, reg09, 2.304f + 0.020f * (vbat & 0x7F),
+                2.304f + 0.020f * (vsys & 0x7F), 2.6f + 0.1f * (vbus & 0x7F),
+                (ichg & 0x7F) * 50, gmv, gma, gsoc);
+  Serial.flush();
+}
+
 bool readRtc(String &timeStr, String &dateKey) {
   uint8_t r[7];
   // PCF8563: 0x02 seconds(+VL), 0x03 min, 0x04 hour, 0x05 day,

@@ -48,6 +48,11 @@ void setBacklight(bool on, uint8_t brightness);
 // BQ27220 state of charge, 0-100, or -1 if the gauge did not answer.
 int batteryPercent();
 
+// Diagnostic: log BQ25896 status/fault/VBAT/VSYS/VBUS + BQ27220
+// voltage/current/SOC. Call periodically; unplug transition shows
+// PG_STAT/VBUS dropping while VBAT/VSYS should hold on battery.
+void logPowerStatus();
+
 // PCF8563 RTC. On success fills "h:mm AM" and "YYYY-MM-DD".
 bool readRtc(String &timeStr, String &dateKey);
 
