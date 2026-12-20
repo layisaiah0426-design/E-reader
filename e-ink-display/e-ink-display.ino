@@ -49,6 +49,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include <esp_system.h>
 
 #include "../src/hw.h"
 
@@ -187,12 +188,24 @@ String gameStatus(GameId g);
 // ---------------------------------------------------------------- setup / loop
 void setup() {
   Serial.begin(115200);
-  delay(500);
-  Serial.println("\nE-ink Display — LILYGO T5 E-Paper S3 Pro Lite, ESP32-S3, 540x960");
+  // Diagnostic build: give USB CDC time to enumerate so early prints
+  // are not lost, then announce every boot step.
+  uint32_t t0 = millis();
+  while (!Serial && millis() - t0 < 3000) delay(10);
+  delay(1000);
+  Serial.println("\n[boot] E-ink Display diagnostic build");
+  Serial.printf("[boot] psramFound=%d psramSize=%u freeHeap=%u resetReason=%d\n",
+                (int)psramFound(), (unsigned)ESP.getPsramSize(),
+                (unsigned)ESP.getFreeHeap(), (int)esp_reset_reason());
+  Serial.flush();
 
+  Serial.println("[boot] Hw::begin..."); Serial.flush();
   Hw::begin();  // I2C, GT911, button, battery, epdiy display
+  Serial.println("[boot] Hw::begin done, Ui::begin..."); Serial.flush();
   Ui::begin();
+  Serial.println("[boot] Store::begin..."); Serial.flush();
   Store::begin();
+  Serial.println("[boot] Store done"); Serial.flush();
   settings = Store::loadSettings();
   backlightOn = settings.backlightOn;
   applyBacklight();
@@ -206,7 +219,9 @@ void setup() {
     Serial.println("RTC time: " + rtcDate + " " + rtcTime);
   }
 
+  Serial.println("[boot] setupDisplay (first frame)..."); Serial.flush();
   setupDisplay();
+  Serial.println("[boot] first frame pushed"); Serial.flush();
 
   // Hold BOOT at power-on: display/touch test pattern, then Home.
   pinMode(PIN_BUTTON_BOOT, INPUT_PULLUP);
@@ -237,10 +252,20 @@ void setup() {
     wifiSetupBegin();
   }
 
+  Serial.println("[boot] drawScreen HOME..."); Serial.flush();
   drawScreen(Screen::HOME);
+  Serial.println("[boot] setup complete, entering loop"); Serial.flush();
 }
 
 void loop() {
+  static uint32_t lastHeartbeatMs = 0;
+  if (millis() - lastHeartbeatMs >= 2000) {
+    lastHeartbeatMs = millis();
+    Serial.printf("[alive] uptime=%lus freeHeap=%u\n",
+                  (unsigned long)(millis() / 1000),
+                  (unsigned)ESP.getFreeHeap());
+    Serial.flush();
+  }
   pollHardware();
 
   if (setupMode) {

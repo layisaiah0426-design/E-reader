@@ -113,7 +113,9 @@ bool begin() {
 #if EINK_USE_EPDIY
   // epdiy owns the TPS65185/PCA9535 sequencing and creates the I2C
   // bus; initialise it before Arduino Wire touches the same pins.
+  Serial.println("[hw] epd_init(epd_board_v7) ..."); Serial.flush();
   epd_init(&epd_board_v7, &ED047TC1, EPD_LUT_64K);
+  Serial.println("[hw] epd_init returned"); Serial.flush();
   g_displayReady = true;
   Serial.println("[hw] epdiy display init (epd_board_v7 / ED047TC1)");
 #else
@@ -121,10 +123,12 @@ bool begin() {
                  "frames render to framebuffer only");
 #endif
 
+  Serial.println("[hw] Wire.begin + I2C scan..."); Serial.flush();
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000);
   i2cScanLog();
 
+  Serial.println("[hw] GT911 reset..."); Serial.flush();
   gt911Reset();
   uint8_t id[4] = {0};
   if (i2cReadReg(PIN_TOUCH_ADDR, 0x8140, true, id, sizeof(id))) {
@@ -185,8 +189,12 @@ void pushFrame(const uint8_t *portraitFb, bool full) {
       }
     }
   }
+  Serial.printf("[hw] pushFrame %s: poweron...\n", full ? "full" : "partial");
+  Serial.flush();
   epd_poweron();
+  Serial.println("[hw] pushFrame: update_screen..."); Serial.flush();
   epd_hl_update_screen(&hl, full ? MODE_GC16 : MODE_DU, 25);
+  Serial.println("[hw] pushFrame: update done, powerdown"); Serial.flush();
   epd_powerdown();  // rails off, peripherals (touch) stay powered
 #else
   Serial.printf("[hw] pushFrame %s (no display driver in this build)\n",
