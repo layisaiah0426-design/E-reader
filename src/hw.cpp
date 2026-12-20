@@ -180,6 +180,78 @@ void ensureButtonInput() {
   }
 }
 
+
+// ---------------------------------------------------------------- BQ25896
+// Charger/PMIC at 0x6B. REG09[5] BATFET_DIS = ship mode: battery FET
+// open, system runs only while VBUS present, unplug = instantly dead
+// and QON/PWR must be held 0.9-1.3s to exit (TI SLUSC76C). Factory
+// firmware can leave it set; our code never cleared it (verified
+// symptom Dec 20, 2026: works on USB at 99%, dead unplugged).
+// Boot init, all read-modify-write preserving other bits:
+//  - REG07[5:4] watchdog = 00 (disabled) FIRST, else expiry reverts
+//    every host-written register to defaults (~40s default)
+//  - REG09 clear BATFET_DIS[5] + BATFET_DLY[3] (battery discharge on)
+//  - REG03 OTG_CONFIG[5]=0 (no boost back into USB), CHG_CONFIG[4]=1
+//  - REG00 EN_HIZ[7]=0 (input FET on)
+//  - REG04 ICHG[6:0] clamp <=1024mA for the 1500mAh cell (chip
+//    default 2048mA is >1C; 64mA/LSB)
+void bq25896Init() {
+  const uint8_t addr = 0x6B;
+  auto rd = [&](uint8_t reg, uint8_t &v) {
+    return i2cReadReg8(addr, reg, &v, 1);
+  };
+  auto rmw = [&](uint8_t reg, uint8_t clearMask, uint8_t setMask,
+                 const char *what) {
+    uint8_t v = 0;
+    if (!rd(reg, v)) {
+      Serial.printf("[hw] BQ25896 REG%02X read FAILED (%s)\n", reg, what);
+      return;
+    }
+    uint8_t nv = (uint8_t)((v & ~clearMask) | setMask);
+    if (nv == v) {
+      Serial.printf("[hw] BQ25896 REG%02X=0x%02X ok (%s)\n", reg, v, what);
+      return;
+    }
+    uint8_t buf[2] = {reg, nv};
+    bool ok = i2cWrite(addr, buf, sizeof(buf));
+    uint8_t back = 0;
+    bool rb = ok && rd(reg, back);
+    Serial.printf("[hw] BQ25896 REG%02X 0x%02X -> 0x%02X %s readback=0x%02X (%s)\n",
+                  reg, v, nv, ok ? "ok" : "WRITE FAILED", rb ? back : 0xFF, what);
+  };
+  uint8_t v = 0;
+  if (!rd(0x14, v)) {
+    Serial.println("[hw] BQ25896 did not answer at 0x6B — battery path unchecked");
+    return;
+  }
+  Serial.printf("[hw] BQ25896 part REG14=0x%02X\n", v);
+  for (uint8_t reg = 0x00; reg <= 0x0E; reg++) {
+    if (rd(reg, v)) Serial.printf("[hw] BQ25896 REG%02X=0x%02X\n", reg, v);
+  }
+  if (rd(0x0B, v))
+    Serial.printf("[hw] BQ25896 status VBUS_STAT=%d CHRG_STAT=%d PG_STAT=%d\n",
+                  v >> 5, (v >> 3) & 0x3, (v >> 2) & 0x1);
+  if (rd(0x0E, v))
+    Serial.printf("[hw] BQ25896 VBAT=%.3fV\n", 2.304f + 0.020f * (v & 0x7F));
+  if (rd(0x11, v))
+    Serial.printf("[hw] BQ25896 VBUS=%.1fV vbus_gd=%d\n",
+                  2.6f + 0.1f * (v & 0x7F), (v >> 7) & 0x1);
+  rmw(0x07, 0x30, 0x00, "watchdog off");
+  rmw(0x09, 0x28, 0x00, "BATFET on (exit ship mode)");
+  rmw(0x03, 0x20, 0x10, "OTG off, charge on");
+  rmw(0x00, 0x80, 0x00, "EN_HIZ off");
+  if (rd(0x04, v) && (v & 0x7F) > 16) {
+    uint8_t nv = (uint8_t)((v & 0x80) | 16);  // 16*64mA = 1024mA
+    uint8_t buf[2] = {0x04, nv};
+    bool ok = i2cWrite(addr, buf, sizeof(buf));
+    Serial.printf("[hw] BQ25896 REG04 ICHG %dmA -> 1024mA %s\n",
+                  (v & 0x7F) * 64, ok ? "ok" : "WRITE FAILED");
+  }
+  if (rd(0x09, v))
+    Serial.printf("[hw] BQ25896 REG09 final=0x%02X BATFET_DIS=%d\n", v, (v >> 5) & 0x1);
+  Serial.flush();
+}
+
 // ---------------------------------------------------------------- begin
 bool begin() {
 #if EINK_USE_EPDIY
@@ -208,6 +280,7 @@ bool begin() {
   i2cScanLog();
   Serial.println("[hw] I2C scan done"); Serial.flush();
   ensureButtonInput();
+  bq25896Init();
 
   Serial.println("[hw] GT911 reset..."); Serial.flush();
   gt911Reset();
